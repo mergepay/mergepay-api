@@ -499,9 +499,8 @@ function firstOperationAccount(tx: Transaction): string | undefined {
  * leading with a `<domain> auth` operation — earns a precise answer:
  *
  *  - signed for another network          → NETWORK_MISMATCH
- *  - window closed / not open / too long → CHALLENGE_EXPIRED /
- *                                          CHALLENGE_NOT_YET_VALID /
- *                                          CHALLENGE_WINDOW_TOO_LONG
+ *  - window closed / not open / too long → CHALLENGE_EXPIRED,
+ *    CHALLENGE_NOT_YET_VALID or CHALLENGE_WINDOW_TOO_LONG
  *  - another home domain                 → HOME_DOMAIN_MISMATCH
  *  - anything else the SDK rejects       → INVALID_CHALLENGE
  *

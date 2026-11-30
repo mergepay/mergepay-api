@@ -6,13 +6,135 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
+  # The single security check, and the only check branch protection needs to
+  # require. Runs before anything that executes repository code (npm install,
+  # Prisma, tsc, vitest); if it fails, no other job runs. Layers: the heuristic
+  # scanner (hidden/obfuscated code, disguised files, auto-run hooks, AI-agent
+  # injection, invisible Unicode), ClamAV with heuristics, and npm registry
+  # signature verification with install scripts disabled. See AGENTS.md.
+  malware-scan:
+    name: malware-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code under test
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # On pull requests the scanner comes from the base branch, so a PR cannot
+      # weaken the scanner that judges it.
+      - name: Checkout trusted scanner from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: .trusted-base
+          sparse-checkout: scripts/security
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+
+      - name: 1/4 Heuristic scan (nothing from the tree is executed)
+        run: |
+          if [ -f .trusted-base/scripts/security/scan-malware.mjs ]; then
+            mv .trusted-base "$RUNNER_TEMP/trusted"
+            scanner="$RUNNER_TEMP/trusted/scripts/security/scan-malware.mjs"
+          else
+            rm -rf .trusted-base
+            echo "::warning::Base branch has no scanner yet; using this commit's copy."
+            scanner=scripts/security/scan-malware.mjs
+          fi
+          node "$scanner" .
+
+      - name: 2/4 Flag changes to security-sensitive files
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- \
+            .github/ scripts/ AGENTS.md CLAUDE.md package.json package-lock.json \
+            .gitignore .eslintrc.cjs tsconfig.json vitest.config.ts vitest.integration.config.ts \
+            prisma/seed.ts .npmrc .yarnrc .yarnrc.yml .vscode/ .idea/ .devcontainer/ .husky/ || true)
+          if [ -n "$changed" ]; then
+            echo "::warning title=Security-sensitive files changed::A maintainer must review these by hand before merging:"
+            echo "$changed"
+          fi
+          binaries=$(git diff --numstat HEAD^1 HEAD | awk '$1 == "-" && $2 == "-" {print $3}')
+          if [ -n "$binaries" ]; then
+            echo "::warning title=Binary files changed::Confirm the purpose of each binary before merging:"
+            echo "$binaries"
+          fi
+          executables=$(git diff --summary HEAD^1 HEAD | grep -E 'create mode 100755|mode change .* => 100755' || true)
+          if [ -n "$executables" ]; then
+            echo "::warning title=Executable files added::$executables"
+          fi
+
+      - name: Install ClamAV
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clamav
+          sudo systemctl stop clamav-freshclam 2>/dev/null || true
+
+      - name: Cache ClamAV virus definitions
+        uses: actions/cache@v4
+        with:
+          path: /var/lib/clamav
+          key: clamav-db-${{ github.run_id }}
+          restore-keys: clamav-db-
+
+      - name: Update virus definitions
+        run: |
+          sudo freshclam --quiet || sudo freshclam --quiet
+          sudo chmod -R a+rX /var/lib/clamav
+
+      - name: 3/4 ClamAV scan with heuristics
+        run: |
+          set +e
+          clamscan --infected --recursive --exclude-dir="^\.git$" \
+            --heuristic-alerts=yes --heuristic-scan-precedence=yes --detect-pua=yes \
+            --alert-broken=yes --alert-encrypted=yes --alert-macros=yes --alert-exceeds-max=yes \
+            --scan-archive=yes --max-filesize=4000M --max-scansize=4000M \
+            -l clamscan-report.txt .
+          status=$?
+          set -e
+          if [ "$status" -eq 1 ]; then
+            echo "::error title=Malware detected::ClamAV flagged files (see the clamav-report artifact). Do not merge."
+            exit 1
+          elif [ "$status" -gt 1 ]; then
+            echo "::error title=Scan error::ClamAV did not complete (exit $status). Treat as failed."
+            exit 1
+          fi
+
+      - name: 4/4 Verify dependency registry signatures (no package scripts run)
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit signatures
+
+      - name: Upload ClamAV report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clamav-report
+          path: clamscan-report.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
   build-test:
+    needs: malware-scan
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/mergepay_test"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20.x
@@ -35,6 +157,7 @@ jobs:
   # `build-test` excludes `tests/` from `tsc`, so nothing else in CI compiles this
   # suite; the job therefore has no build step — Vitest transpiles it directly.
   integration:
+    needs: malware-scan
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -58,6 +181,8 @@ jobs:
       DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/mergepay_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20.x
@@ -91,6 +216,7 @@ jobs:
   # database is fresh, the drift check is authoritative: any difference is the
   # migrations not reproducing the schema, not a stale manual edit.
   migration:
+    needs: malware-scan
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -110,6 +236,8 @@ jobs:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/mergepay_migration
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20.x
@@ -131,4 +259,3 @@ jobs:
       # be reconciled before merge.
       - name: Assert schema and migrations do not drift
         run: npm run prisma:check-drift
-

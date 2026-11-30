@@ -10,13 +10,13 @@
  * issue asks for, end to end through `app.inject`, for both multisig flows:
  *
  *   1. Signature collector (caller-supplied envelope)
- *        POST /api/treasury/proposals                      → tx_proposal.created
- *        POST /api/treasury/proposals/:id/signatures       → signature_added,
- *                                                             ready, submitted
+ *        POST /api/treasury/proposals → tx_proposal.created
+ *        POST /api/treasury/proposals/:id/signatures
+ *          → signature_added, ready, submitted
  *   2. Server-built payment proposal
- *        POST /groups/:groupId/treasury/proposals          → proposal.created
- *        POST /groups/:groupId/treasury/proposals/:id/sign → proposal.signed,
- *                                                             proposal.submitted
+ *        POST /groups/:groupId/treasury/proposals → proposal.created
+ *        POST /groups/:groupId/treasury/proposals/:id/sign
+ *          → proposal.signed, proposal.submitted
  *
  * Assertions per successful request:
  *   - exactly one row per transition (written inside the mutation's

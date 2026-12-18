@@ -259,3 +259,23 @@ jobs:
       # be reconciled before merge.
       - name: Assert schema and migrations do not drift
         run: npm run prisma:check-drift
+
+  # Branch protection on main requires a check called "Scan every file for malware", a name left over
+  # from an earlier version of this workflow. Without a job reporting it, GitHub
+  # waits forever and no PR can merge. It passes only if malware-scan passed; failed, skipped
+  # and cancelled all count as failure.
+  malware-scan-required:
+    name: Scan every file for malware
+    needs: [malware-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every result to be success
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::Upstream job finished as $r, not success."; exit 1; }
+          done

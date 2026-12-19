@@ -28,6 +28,7 @@ import { ProviderError } from "../lib/provider-error";
 import { extractHorizonResultCodes } from "./horizon-errors";
 import { createLogger } from "../lib/logger";
 import { validateAssetSpec, assetConfigToSpec } from "./assets";
+import { submitWithBackoff } from "./submit-with-backoff";
 import { withTimeout, toProviderError } from "./timeout";
 import { defaultReadPolicy, logRetryAttempt, withRetry, type RetryPolicy } from "./retry";
 import {
@@ -35,6 +36,7 @@ import {
   assertTimeBoundsMatchIntent,
   readTimeBounds,
 } from "../lib/time-bounds";
+import { assertPaymentBuildParams } from "../validations/transaction-build";
 
 const horizonClients = new Map<string, Horizon.Server>();
 let _servers: Horizon.Server[] | null = null;
@@ -207,8 +209,8 @@ const retryLog = {
  * burst should not fail the request outright. Disable with
  * HORIZON_RETRY_ON_RATE_LIMIT=false.
  *
- * Submissions never use this: repeating a submitTransaction after an unknown
- * outcome is recovered by hash in the worker, not by retrying here.
+ * Submissions do not use this: a submitTransaction may only be repeated after
+ * the hash lookup in `submit-with-backoff.ts` shows it has not applied.
  */
 function horizonReadPolicy(): RetryPolicy {
   return { ...defaultReadPolicy(), retryRateLimited: config.HORIZON_RETRY_ON_RATE_LIMIT };
@@ -417,31 +419,8 @@ export const stellar = {
     validitySeconds?: number;
     feeStroops?: number | string;
   }): string {
-    // Validate source and destination signer constraints (#880)
-    if (!params.sourcePublicKey || !StrKey.isValidEd25519PublicKey(params.sourcePublicKey)) {
-      throw Errors.badRequest(
-        "invalid_source_account",
-        "Source account must be a valid Stellar public key (G...)"
-      );
-    }
-    if (!params.destination || !StrKey.isValidEd25519PublicKey(params.destination)) {
-      throw Errors.badRequest(
-        "invalid_destination_account",
-        "Destination must be a valid Stellar public key (G...)"
-      );
-    }
-    if (!params.sourceSequence || !/^\d+$/.test(String(params.sourceSequence))) {
-      throw Errors.badRequest(
-        "invalid_sequence",
-        "Source sequence must be a valid numeric sequence string"
-      );
-    }
-    if (params.asset?.issuer && !StrKey.isValidEd25519PublicKey(params.asset.issuer)) {
-      throw Errors.badRequest(
-        "invalid_asset_issuer",
-        "Asset issuer must be a valid Stellar public key (G...)"
-      );
-    }
+    // Validate every input before constructing anything (#880, #1126)
+    assertPaymentBuildParams({ ...params, assetIssuer: params.asset?.issuer });
 
     const networkPassphrase = config.networkPassphrase || Networks.TESTNET;
     const source = new Account(params.sourcePublicKey, params.sourceSequence);
@@ -531,7 +510,7 @@ export const stellar = {
     });
     verifyMultisig(tx, requirement);
     // Deliberately a single attempt here, unlike submitSigned/submitToHorizon
-    // below, which retry transient submission failures (#305). A timeout on a
+    // below, which retry transient submission failures (#305, #1130). A timeout on a
     // submission leaves the outcome genuinely unknown — Horizon may have
     // applied the transaction and lost the response — and this is the treasury
     // path, where the caller already holds the envelope hash. Recovery
@@ -573,12 +552,7 @@ export const stellar = {
   async submitSigned(signedXdr: string): Promise<string> {
     const tx = new Transaction(signedXdr, config.networkPassphrase);
     try {
-      const res = await withTimeout(
-        "Horizon.submitTransaction",
-        config.HORIZON_SUBMIT_TIMEOUT_MS,
-        async () => withHorizonFailover((horizon) => horizon.submitTransaction(tx))
-      );
-      return res.hash;
+      return await submitEnvelope(tx);
     } catch (e: unknown) {
       // Normalize into a categorized ProviderError exactly like the worker's
       // submission path: Horizon result codes become a permanent rejection
@@ -674,14 +648,32 @@ export function parseSignedPaymentXdr(
   return parsed;
 }
 
+/**
+ * Submit a signed envelope, retrying transient failures with exponential
+ * backoff. See {@link submitWithBackoff} for why a retry cannot pay twice.
+ */
+function submitEnvelope(tx: Transaction): Promise<string> {
+  return submitWithBackoff({
+    hash: tx.hash().toString("hex"),
+    submit: async () => {
+      const res = await withTimeout(
+        "Horizon.submitTransaction",
+        config.HORIZON_SUBMIT_TIMEOUT_MS,
+        async () => withHorizonFailover((horizon) => horizon.submitTransaction(tx))
+      );
+      return res.hash;
+    },
+    lookup: (hash) => stellar.getTransaction(hash),
+    policy: defaultReadPolicy(),
+    onRetry: (attempt, delayMs) => {
+      log.warn({ provider: "horizon", attempt, delayMs }, "Retrying transaction submission");
+    },
+  });
+}
+
 async function submitToHorizon(tx: Transaction): Promise<string> {
   try {
-    const res = await withTimeout(
-      "Horizon.submitTransaction",
-      config.HORIZON_SUBMIT_TIMEOUT_MS,
-      async () => withHorizonFailover((horizon) => horizon.submitTransaction(tx))
-    );
-    return res.hash;
+    return await submitEnvelope(tx);
   } catch (e: unknown) {
     // Route every Horizon rejection through the shared mapping (#810/#1057) so
     // the failure carries a stable API code, a ledger-appropriate status, an

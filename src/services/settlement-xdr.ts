@@ -5,11 +5,11 @@ import {
   Memo,
   Networks,
   Operation,
-  StrKey,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
 import { config } from "../config";
 import { memoText } from "./stellar";
+import { assertPaymentBuildParams } from "../validations/transaction-build";
 /**
  * Bind a wallet-signed envelope to the settlement intent the API created.
  *
@@ -138,31 +138,8 @@ export interface DeterministicPaymentParams {
 export function buildDeterministicSettlementPaymentXdr(
   params: DeterministicPaymentParams
 ): string {
-  // Validate signer and account constraints (#880)
-  if (!params.sourcePublicKey || !StrKey.isValidEd25519PublicKey(params.sourcePublicKey)) {
-    throw Errors.badRequest(
-      "invalid_source_account",
-      "Source account must be a valid Stellar public key (G...)"
-    );
-  }
-  if (!params.destination || !StrKey.isValidEd25519PublicKey(params.destination)) {
-    throw Errors.badRequest(
-      "invalid_destination_account",
-      "Destination must be a valid Stellar public key (G...)"
-    );
-  }
-  if (!params.sourceSequence || !/^\d+$/.test(String(params.sourceSequence))) {
-    throw Errors.badRequest(
-      "invalid_sequence",
-      "Source sequence must be a valid numeric sequence string"
-    );
-  }
-  if (params.assetIssuer && !StrKey.isValidEd25519PublicKey(params.assetIssuer)) {
-    throw Errors.badRequest(
-      "invalid_asset_issuer",
-      "Asset issuer must be a valid Stellar public key (G...)"
-    );
-  }
+  // Validate every input before constructing anything (#880, #1126)
+  assertPaymentBuildParams(params);
 
   const networkPassphrase = config.networkPassphrase || Networks.TESTNET;
   const source = new Account(params.sourcePublicKey, params.sourceSequence);

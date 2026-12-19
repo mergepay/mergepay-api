@@ -106,6 +106,12 @@ Run via `npm run prisma:status`. This command:
 - Indicates which migrations have been applied
 - Helps identify pending migrations
 
+`npm run db:migration-health` runs the same check. Both exit non-zero when the
+schema is invalid, a `migration.sql` is missing or empty, migrations are pending
+or failed, the database's history differs from `prisma/migrations`, the database
+has drifted from `schema.prisma`, or it cannot be reached. Pass `-- --json` for
+machine-readable output.
+
 ### `prisma:check-drift`
 
 Run via `npm run prisma:check-drift`. This command:

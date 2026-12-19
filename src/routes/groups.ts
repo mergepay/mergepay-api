@@ -780,6 +780,13 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
       await requireAdmin(id, auth.id, tx);
       const member = await tx.groupMember.findUnique({ where: { groupId_userId: { groupId: id, userId: memberId } } });
       if (!member) throw Errors.notFound("Member not found in this group");
+      // Same last-admin rule as POST /groups/:id/members/role (#1122).
+      if (member.role === "admin" && body.role !== "admin") {
+        const adminCount = await tx.groupMember.count({ where: { groupId: id, role: "admin" } });
+        if (adminCount <= 1) {
+          throw Errors.conflict("last_admin", "Cannot demote the last admin of the group");
+        }
+      }
       const result = await tx.groupMember.update({
         where: { groupId_userId: { groupId: id, userId: memberId } },
         data: { role: body.role },

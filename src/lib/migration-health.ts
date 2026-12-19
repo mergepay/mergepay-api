@@ -9,11 +9,15 @@
  */
 
 import { execSync } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 export type MigrationHealthStatusCode =
   | "synced"
   | "pending_migrations"
   | "failed_migration"
+  | "invalid_migration_files"
+  | "history_diverged"
   | "schema_drift"
   | "drift_check_error"
   | "schema_invalid"
@@ -37,7 +41,27 @@ export type CommandRunner = (
 const DRIFT_PREVIEW_LINES = 12;
 const DRIFT_PREVIEW_COMMAND =
   "npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --script";
+const DEFAULT_MIGRATIONS_DIR = "prisma/migrations";
+/** `prisma migrate status` wording when the database and the directory disagree. */
+const DIVERGED_HISTORY =
+  /migration history and the migrations table from (?:your|the) database are different|migrations? from the database (?:are|is) not found locally/i;
 const POSTGRES_CREDENTIALS = /(postgres(?:ql)?:\/\/[^:\s/@]+:)[^@\s/]+(@)/gi;
+
+/**
+ * Migration folders Prisma cannot apply: those whose `migration.sql` is
+ * missing or blank. `migrate status` does not report a blank one.
+ */
+export function findInvalidMigrations(migrationsDir: string): string[] {
+  if (!existsSync(migrationsDir)) return [];
+  return readdirSync(migrationsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .filter((entry) => {
+      const sql = join(migrationsDir, entry.name, "migration.sql");
+      return !existsSync(sql) || statSync(sql).size === 0;
+    })
+    .map((entry) => entry.name)
+    .sort();
+}
 
 function errorOutput(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
@@ -158,6 +182,15 @@ function remediationFor(statusCode: MigrationHealthStatusCode): string[] {
         "Fix the migration, then mark it with `npx prisma migrate resolve --rolled-back <migration_name>` and re-apply with `npx prisma migrate deploy`.",
         "Use `npx prisma migrate resolve --applied <migration_name>` only when the change was applied manually.",
       ];
+    case "invalid_migration_files":
+      return [
+        "Restore the missing or empty `migration.sql` from version control, or delete the folder if it was never committed.",
+      ];
+    case "history_diverged":
+      return [
+        "Pull the latest `prisma/migrations` so it contains every migration the database has applied.",
+        "Run `npx prisma migrate status` to list the names that differ.",
+      ];
     case "schema_drift":
       return [
         "Generate a migration that captures the difference: `npx prisma migrate dev --name describe_your_change`.",
@@ -184,6 +217,7 @@ function remediationFor(statusCode: MigrationHealthStatusCode): string[] {
 export function checkMigrationHealth(options?: {
   databaseUrl?: string;
   execSyncFn?: CommandRunner;
+  migrationsDir?: string;
 }): MigrationHealthStatus {
   const runner = options?.execSyncFn ?? execSync;
   const dbUrl = options?.databaseUrl ?? process.env.DATABASE_URL;
@@ -215,6 +249,18 @@ export function checkMigrationHealth(options?: {
       message: "Schema validation error: prisma/schema.prisma is not valid; run `npx prisma validate` for details",
       diagnostics,
       remediation: remediationFor("schema_invalid"),
+    };
+  }
+
+  const invalid = findInvalidMigrations(options?.migrationsDir ?? DEFAULT_MIGRATIONS_DIR);
+  if (invalid.length > 0) {
+    diagnostics.push(`❌ Migration folders without SQL: ${invalid.join(", ")}`);
+    return {
+      healthy: false,
+      statusCode: "invalid_migration_files",
+      message: "Some migrations have a missing or empty migration.sql and cannot be applied",
+      diagnostics,
+      remediation: remediationFor("invalid_migration_files"),
     };
   }
 
@@ -337,6 +383,17 @@ export function checkMigrationHealth(options?: {
     };
   } catch (err: unknown) {
     const errorText = errorOutput(err);
+    // `migrate status` exits non-zero here, which is not a connection problem.
+    if (DIVERGED_HISTORY.test(errorText)) {
+      diagnostics.push("❌ The database's migration history differs from prisma/migrations");
+      return {
+        healthy: false,
+        statusCode: "history_diverged",
+        message: "Database has migrations that prisma/migrations does not match",
+        diagnostics,
+        remediation: remediationFor("history_diverged"),
+      };
+    }
     if (/failed to apply|migration.*(?:failed|was started but)/i.test(errorText)) {
       diagnostics.push("❌ A migration failed to apply and must be resolved");
       return {

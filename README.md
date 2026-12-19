@@ -365,6 +365,16 @@ this helper.
 | `HORIZON_READ_RETRY_INITIAL_DELAY_MS` | 250 | Backoff before the first retry |
 | `HORIZON_READ_RETRY_MAX_DELAY_MS` | 2000 | Cap on the exponential backoff |
 
+#### Transaction submission retries
+
+A plain payment or fully signed envelope that fails with a transient or unknown
+outcome is retried with exponential backoff, using the `UPSTREAM_RETRY_*`
+settings below. Before each retry the API looks the transaction up by hash: if
+it has already succeeded that is returned, and only the identical signed
+envelope is ever sent again. Permanent rejections are not retried, and neither
+is the direct multisig payment path, which the worker reconciles. Set
+`UPSTREAM_RETRY_MAX_ATTEMPTS=1` to disable.
+
 #### Upstream retry configuration
 
 General retry configuration for safe Horizon and anchor reads (see `src/services/retry.ts`):
@@ -375,7 +385,7 @@ General retry configuration for safe Horizon and anchor reads (see `src/services
 | `UPSTREAM_RETRY_INITIAL_DELAY_MS` | 200 | Initial delay before first retry |
 | `UPSTREAM_RETRY_MAX_DELAY_MS` | 2000 | Maximum delay cap for exponential backoff |
 | `UPSTREAM_RETRY_JITTER_RATIO` | 0.25 | Fraction of delay applied as random jitter |
-| `HORIZON_RETRY_ON_RATE_LIMIT` | true | Horizon reads in `src/services/stellar.ts` also retry HTTP 429 (honouring `Retry-After` up to `UPSTREAM_RETRY_MAX_DELAY_MS`). Submissions are never retried. |
+| `HORIZON_RETRY_ON_RATE_LIMIT` | true | Horizon reads in `src/services/stellar.ts` also retry HTTP 429 (honouring `Retry-After` up to `UPSTREAM_RETRY_MAX_DELAY_MS`). Submissions are only retried after a hash lookup (see below). |
 
 #### Idempotency configuration
 

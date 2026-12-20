@@ -3,6 +3,7 @@ import {
   createGroupSchema,
   updateGroupSchema,
   groupParamsSchema,
+  groupMemberParamsSchema,
   GROUP_CURRENCIES,
   groupCurrencySchema,
   type CreateGroupInput,
@@ -214,7 +215,11 @@ export interface RemoveGroupMemberResult {
 export async function removeGroupMember(
   options: RemoveGroupMemberOptions
 ): Promise<RemoveGroupMemberResult> {
-  const { actorUserId, groupId, targetUserId, correlationId } = options;
+  const { actorUserId, correlationId } = options;
+  const { id: groupId, memberId: targetUserId } = groupMemberParamsSchema.parse({
+    id: options.groupId,
+    memberId: options.targetUserId,
+  });
 
   if (targetUserId === actorUserId) {
     throw Errors.badRequest(
@@ -224,7 +229,7 @@ export async function removeGroupMember(
   }
 
   const runWithTx = async (tx: any) => {
-    await requireAdmin(groupId, actorUserId, tx);
+    await requireActiveAdmin(groupId, actorUserId, tx);
 
     const target = await tx.groupMember.findUnique({
       where: { groupId_userId: { groupId, userId: targetUserId } },

@@ -82,10 +82,12 @@ export const memberIdSchema = z
 export const groupParamsSchema = z.object({ id: groupIdSchema });
 
 /** `{ id, memberId }` for routes addressing one member of a group. */
-export const groupMemberParamsSchema = z.object({
-  id: groupIdSchema,
-  memberId: memberIdSchema,
-});
+export const groupMemberParamsSchema = z
+  .object({
+    id: groupIdSchema,
+    memberId: memberIdSchema,
+  })
+  .strict();
 
 /**
  * Query for `GET /groups`: the shared cursor plus filters on the membership

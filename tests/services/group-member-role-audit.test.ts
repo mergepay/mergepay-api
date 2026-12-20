@@ -245,6 +245,98 @@ describe("Group Member Role Audit Logging (#876)", () => {
       expect(auditData.action).toBe(AuditAction.GROUP_MEMBER_ROLE_CHANGE);
       expect(auditData.userId).toBe(ACTOR_ADMIN_ID);
       expect(auditData.entityId).toBe(TARGET_USER_ID);
+      expect(auditData.metadata).toMatchObject({
+        targetUserId: TARGET_USER_ID,
+        previousRole: "member",
+        newRole: "admin",
+      });
+    });
+
+    it("is idempotent and skips audit logging on PATCH when role is unchanged", async () => {
+      const now = new Date();
+      prisma.groupMember.findUnique.mockImplementation(async ({ where }: any) => {
+        const userId = where?.groupId_userId?.userId;
+        return {
+          id: `mem_${userId}`,
+          groupId: GROUP_ID,
+          userId,
+          role: "admin",
+          joinedAt: now,
+          user: { id: userId, stellarPublicKey: PUBLIC_KEY, createdAt: now },
+        };
+      });
+      prisma.groupMember.findFirst.mockResolvedValue({
+        id: "mem_actor",
+        groupId: GROUP_ID,
+        userId: ACTOR_ADMIN_ID,
+        role: "admin",
+        joinedAt: now,
+      });
+
+      const res = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/groups/${GROUP_ID}/members/${TARGET_USER_ID}`,
+        headers: authHeader(ACTOR_ADMIN_ID),
+        payload: { role: "admin" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(prisma.groupMember.update).not.toHaveBeenCalled();
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("API Route Integration: POST /groups/:id/members/role (#1283)", () => {
+    it("records group.member_role_change via logActionTx with actor, before/after roles, and correlationId", async () => {
+      const now = new Date();
+      prisma.groupMember.findUnique.mockImplementation(async ({ where }: any) => {
+        const userId = where?.groupId_userId?.userId;
+        if (userId === ACTOR_ADMIN_ID) {
+          return { id: "mem_actor", groupId: GROUP_ID, userId: ACTOR_ADMIN_ID, role: "admin", joinedAt: now };
+        }
+        if (userId === TARGET_USER_ID) {
+          return { id: "mem_target", groupId: GROUP_ID, userId: TARGET_USER_ID, role: "member", joinedAt: now };
+        }
+        return null;
+      });
+      prisma.groupMember.findFirst.mockResolvedValue({
+        id: "mem_actor",
+        groupId: GROUP_ID,
+        userId: ACTOR_ADMIN_ID,
+        role: "admin",
+        joinedAt: now,
+      });
+      prisma.groupMember.update.mockResolvedValue({
+        id: "mem_target",
+        groupId: GROUP_ID,
+        userId: TARGET_USER_ID,
+        role: "admin",
+        joinedAt: now,
+      });
+
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/v1/groups/${GROUP_ID}/members/role`,
+        headers: authHeader(ACTOR_ADMIN_ID),
+        payload: { userId: TARGET_USER_ID, role: "admin" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(prisma.auditLog.create).toHaveBeenCalledTimes(1);
+      const auditData = prisma.auditLog.create.mock.calls[0][0].data;
+      expect(auditData).toMatchObject({
+        userId: ACTOR_ADMIN_ID,
+        groupId: GROUP_ID,
+        action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        entityType: "group_member",
+        entityId: TARGET_USER_ID,
+        metadata: {
+          targetUserId: TARGET_USER_ID,
+          previousRole: "member",
+          newRole: "admin",
+        },
+      });
+      expect(auditData.correlationId).toBeTruthy();
     });
   });
 });

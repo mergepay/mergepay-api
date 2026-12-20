@@ -205,7 +205,10 @@ function providerResolution(
   };
 }
 
-export function resolveError(err: unknown): ResolvedError {
+export function resolveError(
+  err: unknown,
+  options?: { bodyLimitBytes?: number }
+): ResolvedError {
   if (err === null || err === undefined) {
     return {
       status: 500,
@@ -264,7 +267,7 @@ export function resolveError(err: unknown): ResolvedError {
     };
   }
 
-  const limitError = toRequestLimitError(err);
+  const limitError = toRequestLimitError(err, options?.bodyLimitBytes);
   if (limitError) {
     return { status: limitError.status, code: limitError.code, message: limitError.message };
   }
@@ -353,7 +356,9 @@ export function serializeError(
 export const errorHandlerPlugin = fp(async function errorHandlerPlugin(app: FastifyInstance) {
   app.setErrorHandler((err: Error, req: FastifyRequest, reply: FastifyReply) => {
     const requestId = req.id as string;
-    const resolved = resolveError(err);
+    const resolved = resolveError(err, {
+      bodyLimitBytes: req.routeOptions?.bodyLimit,
+    });
 
     for (const [name, value] of Object.entries(resolved.headers ?? {})) {
       reply.header(name, value);

@@ -865,8 +865,14 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     const body = memberRoleSchema.parse(req.body);
     const updated = await prisma.$transaction(async (tx) => {
       await requireAdmin(id, auth.id, tx);
-      const member = await tx.groupMember.findUnique({ where: { groupId_userId: { groupId: id, userId: memberId } } });
+      const member = await tx.groupMember.findUnique({
+        where: { groupId_userId: { groupId: id, userId: memberId } },
+        include: { user: true },
+      });
       if (!member) throw Errors.notFound("Member not found in this group");
+      if (member.role === body.role) {
+        return member;
+      }
       // Same last-admin rule as POST /groups/:id/members/role (#1122).
       if (member.role === "admin" && body.role !== "admin") {
         const adminCount = await tx.groupMember.count({ where: { groupId: id, role: "admin" } });
@@ -879,13 +885,27 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
         data: { role: body.role },
         include: { user: true },
       });
-      req.log.info({ userId: auth.id, groupId: id, memberId, action: "group.member.update" }, "Audit: group member updated");
-      await auditGroupMemberActionTx(tx, {
+      req.log.info(
+        {
+          userId: auth.id,
+          groupId: id,
+          memberId,
+          previousRole: member.role,
+          newRole: body.role,
+          action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        },
+        "Audit: group member role updated"
+      );
+      await logActionTx(tx, {
         correlationId: req.id,
-        userId: auth.id,
+        actorId: auth.id,
+        actorType: "user",
+        actorPublicKey: auth.stellarPublicKey,
         groupId: id,
-        memberId,
         action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        resourceType: "group_member",
+        resourceId: memberId,
+        outcome: "success",
         metadata: {
           targetUserId: memberId,
           previousRole: member.role,
@@ -900,7 +920,10 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
   app.delete(
     "/groups/:id/members/:memberId",
     {
-      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupMemberParamsSchema }),
+      ],
       schema: {
         tags: ["Groups"],
         summary: "Remove a member from a group",
@@ -1010,12 +1033,16 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
         data: { role: body.role },
       });
 
-      await auditGroupMemberActionTx(tx, {
+      await logActionTx(tx, {
         correlationId: req.id,
-        userId: auth.id,
+        actorId: auth.id,
+        actorType: "user",
+        actorPublicKey: auth.stellarPublicKey,
         groupId: id,
-        memberId: body.userId,
         action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        resourceType: "group_member",
+        resourceId: body.userId,
+        outcome: "success",
         metadata: {
           targetUserId: body.userId,
           previousRole: target.role,

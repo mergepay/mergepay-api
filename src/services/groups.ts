@@ -3,6 +3,7 @@ import {
   createGroupSchema,
   updateGroupSchema,
   groupParamsSchema,
+  groupMemberParamsSchema,
   GROUP_CURRENCIES,
   groupCurrencySchema,
   type CreateGroupInput,
@@ -105,9 +106,11 @@ export {
 
 export interface ModifyGroupMemberRoleOptions {
   actorUserId: string;
+  actorPublicKey?: string | null;
   groupId: string;
   targetUserId: string;
   newRole: "admin" | "member";
+  correlationId?: string | null;
   tx?: any;
 }
 
@@ -128,7 +131,7 @@ export interface ModifyGroupMemberRoleResult {
 export async function modifyGroupMemberRole(
   options: ModifyGroupMemberRoleOptions
 ): Promise<ModifyGroupMemberRoleResult> {
-  const { actorUserId, groupId, targetUserId, newRole } = options;
+  const { actorUserId, actorPublicKey, groupId, targetUserId, newRole, correlationId } = options;
 
   const runWithTx = async (tx: any) => {
     await requireAdmin(groupId, actorUserId, tx);
@@ -164,11 +167,16 @@ export async function modifyGroupMemberRole(
       data: { role: newRole },
     });
 
-    await auditGroupMemberActionTx(tx, {
-      userId: actorUserId,
+    await logActionTx(tx, {
+      correlationId: correlationId ?? null,
+      actorId: actorUserId,
+      actorType: "user",
+      actorPublicKey: actorPublicKey ?? null,
       groupId,
-      memberId: targetUserId,
       action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+      resourceType: "group_member",
+      resourceId: targetUserId,
+      outcome: "success",
       metadata: {
         targetUserId,
         previousRole: target.role,
@@ -214,7 +222,11 @@ export interface RemoveGroupMemberResult {
 export async function removeGroupMember(
   options: RemoveGroupMemberOptions
 ): Promise<RemoveGroupMemberResult> {
-  const { actorUserId, groupId, targetUserId, correlationId } = options;
+  const { actorUserId, correlationId } = options;
+  const { id: groupId, memberId: targetUserId } = groupMemberParamsSchema.parse({
+    id: options.groupId,
+    memberId: options.targetUserId,
+  });
 
   if (targetUserId === actorUserId) {
     throw Errors.badRequest(
@@ -224,7 +236,7 @@ export async function removeGroupMember(
   }
 
   const runWithTx = async (tx: any) => {
-    await requireAdmin(groupId, actorUserId, tx);
+    await requireActiveAdmin(groupId, actorUserId, tx);
 
     const target = await tx.groupMember.findUnique({
       where: { groupId_userId: { groupId, userId: targetUserId } },

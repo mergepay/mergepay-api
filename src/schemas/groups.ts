@@ -132,6 +132,36 @@ export const groupCurrencySchema = z.enum(GROUP_CURRENCIES, {
 });
 
 /**
+ * Query parameters for `POST /groups/:id/balance/recalculate` (issue #1276).
+ */
+export const recalculateGroupBalanceQuerySchema = z
+  .object({
+    asset: groupCurrencySchema.optional(),
+    includeInactiveMembers: booleanQuerySchema.optional(),
+  })
+  .strict();
+
+export type RecalculateGroupBalanceQuery = z.infer<
+  typeof recalculateGroupBalanceQuerySchema
+>;
+
+/**
+ * Optional request body for `POST /groups/:id/balance/recalculate` (issue #1276).
+ * Accepts an empty/omitted body or explicit filter/reason fields.
+ */
+export const recalculateGroupBalanceBodySchema = z
+  .object({
+    asset: groupCurrencySchema.optional(),
+    includeInactiveMembers: z.boolean().optional(),
+    reason: sanitizedTextField({ max: 200 }).optional(),
+  })
+  .strict();
+
+export type RecalculateGroupBalanceBody = z.infer<
+  typeof recalculateGroupBalanceBodySchema
+>;
+
+/**
  * Reject a payload that declares the same setting through more than one of the
  * currency aliases with different values.
  *

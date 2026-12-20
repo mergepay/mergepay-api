@@ -7,6 +7,7 @@ import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
 import { requireMembership, requireAdmin } from "../services/access";
 import { groupMembership, requireGroupAdmin, requireGroupMember } from "../middleware";
+import { validateRequest } from "../middleware/validate-request";
 import { stellar } from "../services/stellar";
 import { inviteCode } from "../services/codes";
 import { auditGroupMemberActionTx, auditTx, logActionTx } from "../services/audit";
@@ -30,12 +31,16 @@ import {
   groupMemberParamsSchema,
   groupListQuerySchema,
   groupMemberListQuerySchema,
+  recalculateGroupBalanceQuerySchema,
+  recalculateGroupBalanceBodySchema,
+  type RecalculateGroupBalanceQuery,
+  type RecalculateGroupBalanceBody,
 } from "../schemas/groups";
 import {
   groupPrimaryAsset,
   loadGroupBalances,
 } from "../services/group-balances";
-import { removeGroupMember } from "../services/groups";
+import { recalculateGroupBalances, removeGroupMember } from "../services/groups";
 import { composeWhere } from "../schemas/common";
 import {
   buildPage,
@@ -316,6 +321,88 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     });
     return { balances };
   });
+
+  // -- recalculate balances (admin-only, issue #1276) -------------------------
+  app.post(
+    "/groups/:id/balance/recalculate",
+    {
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({
+          params: groupParamsSchema,
+          query: recalculateGroupBalanceQuerySchema,
+          body: recalculateGroupBalanceBodySchema.optional(),
+        }),
+      ],
+      schema: {
+        tags: ["Groups"],
+        summary: "Recalculate group expense balances",
+        description:
+          "Admin-only. Recomputes per-asset member net balances and settlement suggestions inside a transaction, verifies exact stroop zero-sum consistency, clears cached treasury balances, and writes a `group.balance_recalc` audit entry.",
+        params: openApiIdParams(),
+        querystring: openApiQuery({
+          asset: {
+            type: "string",
+            description: "Optional currency filter (`XLM` or `USDC`).",
+          },
+          includeInactiveMembers: {
+            type: "string",
+            description:
+              "When `true`, include non-active/former members with historical ledger entries.",
+          },
+        }),
+        response: {
+          ...openApiResponse(
+            {
+              groupId: { type: "string" },
+              recalculatedAt: { type: "string" },
+              asset: { type: "string" },
+              includeInactiveMembers: { type: "boolean" },
+              memberCount: { type: "number" },
+              expenseCount: { type: "number" },
+              settlementCount: { type: "number" },
+              zeroSumVerified: { type: "boolean" },
+              assetBalances: {
+                type: "array",
+                items: { type: "object", additionalProperties: true },
+              },
+            },
+            [
+              "groupId",
+              "recalculatedAt",
+              "asset",
+              "includeInactiveMembers",
+              "memberCount",
+              "expenseCount",
+              "settlementCount",
+              "zeroSumVerified",
+              "assetBalances",
+            ]
+          ),
+          ...openApiErrorResponses(400, 401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
+      const auth = requireUser(req);
+      const { id } = req.params as { id: string };
+      const query = req.query as RecalculateGroupBalanceQuery;
+      const body = (req.body ?? {}) as RecalculateGroupBalanceBody;
+
+      const result = await recalculateGroupBalances({
+        actorUserId: auth.id,
+        groupId: id,
+        asset: body.asset ?? query.asset,
+        includeInactiveMembers:
+          body.includeInactiveMembers ?? query.includeInactiveMembers,
+        reason: body.reason,
+        correlationId: req.id,
+      });
+
+      groupBalanceCache.delete(id);
+      return result;
+    }
+  );
 
   // -- detail -----------------------------------------------------------------
   app.get(

@@ -1685,13 +1685,21 @@ export async function deliverPendingWebhooks(): Promise<void> {
  */
 export async function expireStaleTreasuryProposals(): Promise<void> {
   const job = jobLogger("treasury_proposal_expiry", "batch", log);
-  const { expired, olderThan } = await expireStaleProposals();
+  const { expired, failed, skipped, scanned, olderThan } =
+    await expireStaleProposals({
+      onError: (proposalId, err) => {
+        job.error(err, { proposalId }, "treasury proposal expiration failed");
+      },
+    });
 
-  // Only speak up when something actually changed. A quiet sweep is the normal
-  // case and logging it every cycle would bury the runs that mattered.
-  if (expired > 0) {
+  // Only speak up when something actually changed or failed. A quiet sweep is
+  // the normal case and logging it every cycle would bury the runs that mattered.
+  if (expired > 0 || failed > 0) {
     job.log("completed", {
+      scanned,
       expired,
+      skipped,
+      failed,
       olderThan: olderThan.toISOString(),
     });
   }

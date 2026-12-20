@@ -900,7 +900,10 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
   app.delete(
     "/groups/:id/members/:memberId",
     {
-      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupMemberParamsSchema }),
+      ],
       schema: {
         tags: ["Groups"],
         summary: "Remove a member from a group",

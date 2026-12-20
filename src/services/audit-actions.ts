@@ -28,6 +28,7 @@ export const AuditAction = {
   GROUP_LEAVE: "group.leave",
   GROUP_MEMBER_REMOVE: "group.member_remove",
   GROUP_MEMBER_ROLE_CHANGE: "group.member_role_change",
+  GROUP_BALANCE_RECALC: "group.balance_recalc",
 
   // ── Treasury ────────────────────────────────────────────────────────
   TREASURY_ENABLE: "treasury.enable",

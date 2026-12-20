@@ -461,6 +461,16 @@ const schema = z.object({
     .positive()
     .max(10 * 1024 * 1024)
     .default(256 * 1024),
+  // Tighter payload ceiling for group expense creation/mutation endpoints
+  // (issue #1293). A legitimate expense with 100 split participants and full
+  // description fits well under 64 KB; larger payloads are rejected with 413
+  // before validation or DB work runs.
+  EXPENSE_BODY_LIMIT_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(10 * 1024 * 1024)
+    .default(64 * 1024),
   MULTIPART_FILE_SIZE_BYTES: z.coerce
     .number()
     .int()

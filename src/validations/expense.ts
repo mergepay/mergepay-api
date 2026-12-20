@@ -79,7 +79,12 @@ export const createExpenseSchema = z
     shares: z.array(shareInput).min(1).max(100),
     payerUserId: identifierSchema.optional(),
     memo: memoSchema,
-    receiptUrl: z.string().url("Receipt URL must be a valid URL").nullable().optional(),
+    receiptUrl: z
+      .string()
+      .max(2048, "Receipt URL must be at most 2048 characters")
+      .url("Receipt URL must be a valid URL")
+      .nullable()
+      .optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -182,7 +187,12 @@ export const updateExpenseSchema = z
     title: sanitizedTextField({ min: 1, max: 80 }).optional(),
     description: sanitizedTextField({ max: 500 }).nullable().optional(),
     memo: memoSchema,
-    receiptUrl: z.string().url("Receipt URL must be a valid URL").nullable().optional(),
+    receiptUrl: z
+      .string()
+      .max(2048, "Receipt URL must be at most 2048 characters")
+      .url("Receipt URL must be a valid URL")
+      .nullable()
+      .optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

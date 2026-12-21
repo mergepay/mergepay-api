@@ -162,12 +162,34 @@ const transactionXdrSchema = z
 export const sep10VerifyRequestSchema = z
   .object({
     transaction: transactionXdrSchema,
+    // Optional explicit network binding. A wallet that states the network it
+    // signed for must match the network this server issues challenges on;
+    // otherwise the envelope is for another network and will always fail
+    // verification. Rejecting it here gives a clear 400 instead of an opaque
+    // 401 from the transaction parser.
+    network_passphrase: z
+      .string({ invalid_type_error: "network_passphrase must be a string" })
+      .min(1, "network_passphrase must not be empty")
+      .max(128, "network_passphrase is too long")
+      .optional(),
     home_domain: sep10DomainSchema.optional(),
     client_domain: clientDomainSchema.optional(),
     // Accept the original API spelling for existing clients.
     clientDomain: clientDomainSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (
+      value.network_passphrase !== undefined &&
+      value.network_passphrase !== config.networkPassphrase
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["network_passphrase"],
+        message: "network_passphrase does not match this server's Stellar network",
+      });
+    }
+  });
 
 export type Sep10VerifyRequest = z.infer<typeof sep10VerifyRequestSchema>;
 

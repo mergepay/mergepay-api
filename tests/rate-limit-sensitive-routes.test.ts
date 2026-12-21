@@ -215,7 +215,7 @@ describe("rate limiting on the real app wiring", () => {
   });
 
   it("POST /auth/refresh — per-route budget, headers, and 429 envelope", async () => {
-    const max = policies.authVerify.max;
+    const max = policies.authRefresh.max;
     await exhaustAndAssert({
       method: "POST",
       url: "/auth/refresh",
@@ -1192,7 +1192,7 @@ describe("sensitive authentication and payment endpoints rate limiting (#523)", 
   });
 
   it("simulates rapid successive brute-force requests to POST /auth/refresh and triggers 429", async () => {
-    const max = policies.authVerify.max;
+    const max = policies.authRefresh.max;
     const remoteAddress = "198.51.100.103";
 
     for (let i = 0; i < max; i++) {

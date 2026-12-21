@@ -369,6 +369,12 @@ const schema = z.object({
   RATE_LIMIT_AUTH_CHALLENGE_WINDOW_MS: z.coerce.number().int().positive().max(MAX_RATE_LIMIT_WINDOW_MS).default(60000),
   RATE_LIMIT_AUTH_VERIFY_MAX: z.coerce.number().int().positive().max(100000).default(10),
   RATE_LIMIT_AUTH_VERIFY_WINDOW_MS: z.coerce.number().int().positive().max(MAX_RATE_LIMIT_WINDOW_MS).default(60000),
+  // Refresh mints a new session, so it is limited as tightly as verification,
+  // but in its own bucket: a client rotating tokens must not spend the login
+  // verification budget, and an attacker probing refresh tokens must not
+  // block a legitimate SEP-10 login from the same IP.
+  RATE_LIMIT_AUTH_REFRESH_MAX: z.coerce.number().int().positive().max(100000).default(10),
+  RATE_LIMIT_AUTH_REFRESH_WINDOW_MS: z.coerce.number().int().positive().max(MAX_RATE_LIMIT_WINDOW_MS).default(60000),
   RATE_LIMIT_SETTLEMENT_CREATE_MAX: z.coerce.number().int().positive().max(100000).default(20),
   RATE_LIMIT_SETTLEMENT_CREATE_WINDOW_MS: z.coerce.number().int().positive().max(MAX_RATE_LIMIT_WINDOW_MS).default(60000),
   RATE_LIMIT_SETTLEMENT_CONFIRM_MAX: z.coerce.number().int().positive().max(100000).default(20),

@@ -153,7 +153,9 @@ describe("sensitive routes carry the tighter per-route budget", () => {
     // would make 429s an oracle for whether an account is known.
     ["POST", "/api/v1/auth/challenge", "authChallenge"],
     ["POST", "/api/v1/auth/verify", "authVerify"],
-    ["POST", "/api/v1/auth/refresh", "authVerify"],
+    // Refresh has its own verification-strength bucket so token rotation
+    // cannot spend the SEP-10 login verification budget.
+    ["POST", "/api/v1/auth/refresh", "authRefresh"],
     // Session teardown (#682). Keyed by IP for the same reason as the two
     // above: the route answers `ok` without a valid token on purpose, so
     // there is no identity to key by on the path that does the work.

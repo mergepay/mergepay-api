@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
+import { config } from "../../src/config";
 import {
   sep10ChallengeRequestSchema,
   sep10QuerySchema,
@@ -111,6 +112,46 @@ describe("sep10VerifyRequestSchema", () => {
     expect(result.success).toBe(true);
     if (result.success) {
       expect(result.data.clientDomain).toBe("app.example.com");
+    }
+  });
+
+  it("accepts the configured network_passphrase", () => {
+    const result = sep10VerifyRequestSchema.safeParse({
+      transaction: validTransaction,
+      network_passphrase: config.networkPassphrase,
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.network_passphrase).toBe(config.networkPassphrase);
+    }
+  });
+
+  it("rejects a network_passphrase for another network", () => {
+    const result = sep10VerifyRequestSchema.safeParse({
+      transaction: validTransaction,
+      network_passphrase:
+        config.networkPassphrase === "Test SDF Network ; September 2015"
+          ? "Public Global Stellar Network ; September 2015"
+          : "Test SDF Network ; September 2015",
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.errors.some((e) => e.path.includes("network_passphrase"))).toBe(true);
+    }
+  });
+
+  it.each([
+    ["empty string", ""],
+    ["non-string value", 42],
+    ["oversized string", "x".repeat(129)],
+  ])("rejects invalid network_passphrase (%s)", (_label, network_passphrase) => {
+    const result = sep10VerifyRequestSchema.safeParse({
+      transaction: validTransaction,
+      network_passphrase,
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.errors.some((e) => e.path.includes("network_passphrase"))).toBe(true);
     }
   });
 

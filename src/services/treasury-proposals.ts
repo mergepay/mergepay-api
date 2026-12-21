@@ -79,6 +79,8 @@ export interface CreateProposalParams {
   assetIssuer: string | null;
   memo: string | null;
   expiresInDays?: number;
+  /** Per-request correlation id recorded on the audit row. */
+  correlationId?: string | null;
 }
 
 export interface SignatureSubmission {
@@ -125,6 +127,7 @@ async function persistSubmissionFailure(
     groupId: string;
     userId: string;
     actorPublicKey?: string | null;
+    correlationId?: string | null;
   },
   failure: SubmissionFailure
 ): Promise<void> {
@@ -152,6 +155,7 @@ async function persistSubmissionFailure(
       userId: args.userId,
       groupId: proposal.groupId,
       actorPublicKey: failure.actorPublicKey,
+      correlationId: args.correlationId ?? null,
       action: AuditAction.TREASURY_PROPOSAL_FAILED,
       proposalId: proposal.id,
       outcome: "failure",
@@ -224,7 +228,7 @@ export const treasuryProposalsService = {
     } catch (error) {
       const classified = classifyProposalBuildError(error);
       await audit({
-        correlationId: null,
+        correlationId: params.correlationId ?? null,
         userId: params.creatorId,
         groupId: params.groupId,
         // The attempt is still the creator's, even though no proposal row
@@ -266,6 +270,7 @@ export const treasuryProposalsService = {
         userId: params.creatorId,
         groupId: params.groupId,
         actorPublicKey: params.creatorPublicKey,
+        correlationId: params.correlationId ?? null,
         action: AuditAction.TREASURY_PROPOSAL_CREATED,
         proposalId: created.id,
         metadata: {
@@ -287,7 +292,7 @@ export const treasuryProposalsService = {
     } catch (error) {
       const classified = classifyProposalBuildError(error);
       await audit({
-        correlationId: null,
+        correlationId: params.correlationId ?? null,
         userId: params.creatorId,
         groupId: params.groupId,
         actorPublicKey: params.creatorPublicKey,
@@ -360,6 +365,8 @@ export const treasuryProposalsService = {
      * weight of their own (public material only — issue #924).
      */
     actorPublicKey?: string | null;
+    /** Per-request correlation id recorded on every audit row the call writes. */
+    correlationId?: string | null;
   }): Promise<{
     status: string;
     signatureCount: number;
@@ -593,6 +600,7 @@ export const treasuryProposalsService = {
             userId: signerUserId,
             groupId: proposal.groupId,
             actorPublicKey: pk,
+            correlationId: args.correlationId ?? null,
             action: AuditAction.TREASURY_PROPOSAL_SIGNED,
             proposalId: proposal.id,
             metadata: {
@@ -642,7 +650,8 @@ export const treasuryProposalsService = {
           // fallback for callers that supply no key of their own.
           args.actorPublicKey ?? verified.at(-1)?.publicKey ?? null,
           args.userId,
-          proposal.updatedAt
+          proposal.updatedAt,
+          args.correlationId ?? null
         );
         events.push({
           eventType: "treasury.proposal.submitted",
@@ -695,7 +704,8 @@ export const treasuryProposalsService = {
     storedSignatures: StoredTreasurySignature[],
     actorPublicKey: string | null,
     actorUserId: string | null,
-    originalVersion?: Date
+    originalVersion?: Date,
+    correlationId?: string | null
   ): Promise<{
     status: string;
     signatureCount: number;
@@ -735,6 +745,7 @@ export const treasuryProposalsService = {
       userId: actorUserId,
       groupId: proposal.groupId,
       actorPublicKey,
+      correlationId: correlationId ?? null,
       action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
       proposalId: proposal.id,
       metadata: {

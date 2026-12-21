@@ -98,6 +98,7 @@ describe("openApiBody", () => {
 
       expect(Object.keys(documented.properties as object)).toEqual([
         "transaction",
+        "network_passphrase",
         "home_domain",
         "client_domain",
         "clientDomain",

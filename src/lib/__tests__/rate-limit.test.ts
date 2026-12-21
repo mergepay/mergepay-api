@@ -25,9 +25,38 @@ describe("rateLimitPolicies — auth endpoint policies exist", () => {
     expect(policies).toHaveProperty("authVerify");
   });
 
+  it("defines an authRefresh policy", () => {
+    const policies = rateLimitPolicies();
+    expect(policies).toHaveProperty("authRefresh");
+  });
+
   it("defines an authLogout policy", () => {
     const policies = rateLimitPolicies();
     expect(policies).toHaveProperty("authLogout");
+  });
+});
+
+describe("rateLimitPolicies — authRefresh policy shape", () => {
+  it("is keyed by IP, not by user (pre-auth endpoint)", () => {
+    const { authRefresh } = rateLimitPolicies();
+    expect(authRefresh.keyBy).toBe("ip");
+  });
+
+  it("runs on onRequest hook", () => {
+    const { authRefresh } = rateLimitPolicies();
+    expect(authRefresh.hook).toBe("onRequest");
+  });
+
+  it("has a positive max and time window", () => {
+    const { authRefresh } = rateLimitPolicies();
+    expect(authRefresh.max).toBeGreaterThan(0);
+    expect(authRefresh.timeWindow).toBeGreaterThan(0);
+  });
+
+  it("has a prefix distinct from authChallenge and authVerify", () => {
+    const policies = rateLimitPolicies();
+    expect(policies.authRefresh.prefix).not.toBe(policies.authChallenge.prefix);
+    expect(policies.authRefresh.prefix).not.toBe(policies.authVerify.prefix);
   });
 });
 
@@ -163,7 +192,7 @@ describe("rateLimited — Fastify route config shape", () => {
   });
 
   it("produces valid config for each auth policy name", () => {
-    const authPolicies = ["authChallenge", "authVerify", "authLogout"] as const;
+    const authPolicies = ["authChallenge", "authVerify", "authRefresh", "authLogout"] as const;
 
     for (const name of authPolicies) {
       const opts = rateLimited(name);

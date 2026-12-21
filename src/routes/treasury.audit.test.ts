@@ -13,7 +13,7 @@ describe("Treasury Proposal Audit Logging", () => {
       update: {},
       create: {
         id: userId,
-        email: "audit@test.com",
+        name: "Audit Test User",
         stellarPublicKey: "GBTESTPUK77777777777777777777777777777777777777777777777",
       },
     });
@@ -60,7 +60,6 @@ describe("Treasury Proposal Audit Logging", () => {
           action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
           entityType: "treasury_transaction",
           entityId: txId,
-          outcome: "success",
           metadata: { hash: "abc123hash", direction: "withdrawal" },
         },
       });
@@ -72,7 +71,6 @@ describe("Treasury Proposal Audit Logging", () => {
           action: AuditAction.TREASURY_PROPOSAL_SIGNED,
           entityType: "treasury_transaction",
           entityId: txId,
-          outcome: "success",
           metadata: { hash: "abc123hash", direction: "withdrawal", signedBy: userId },
         },
       });

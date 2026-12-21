@@ -52,7 +52,7 @@ export type {
   MultisigVerificationResult,
 };
 
-import { logActionTx } from "./audit";
+import { auditTx } from "./audit";
 import { AuditAction } from "./audit-actions";
 
 export interface SignTreasuryProposalParams {
@@ -71,8 +71,7 @@ export async function signTreasuryProposal(
       where: { id: params.proposalId },
       data: { status: "SIGNED" },
     });
-    await logActionTx({
-      correlationId: "",
+    await auditTx(tx, {
       userId: params.userId,
       groupId: params.groupId,
       actorPublicKey: params.actorPublicKey,
@@ -85,7 +84,7 @@ export async function signTreasuryProposal(
         outcome: "SUCCESS",
         timestamp: new Date().toISOString(),
       },
-    }, tx);
+    });
   };
   if (txClient) {
     await runner(txClient);
@@ -111,8 +110,7 @@ export async function rejectTreasuryProposal(
       where: { id: params.proposalId },
       data: { status: "REJECTED" },
     });
-    await logActionTx({
-      correlationId: "",
+    await auditTx(tx, {
       userId: params.userId,
       groupId: params.groupId,
       actorPublicKey: params.actorPublicKey,
@@ -126,7 +124,7 @@ export async function rejectTreasuryProposal(
         reason: params.reason,
         timestamp: new Date().toISOString(),
       },
-    }, tx);
+    });
   };
   if (txClient) {
     await runner(txClient);

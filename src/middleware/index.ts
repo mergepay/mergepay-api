@@ -1,4 +1,5 @@
 export * from "./audit";
+export * from "./correlation";
 export * from "./group-guard";
 export * from "./validate-request";
 export * from "./group-expense-audit";

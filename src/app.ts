@@ -12,7 +12,7 @@ import idempotencyPlugin from "./plugins/idempotency";
 import loggingPlugin from "./plugins/logging";
 import openAPIPlugin from "./plugins/openapi";
 import rateLimitPlugin, { type RateLimitRegistration } from "./plugins/rate-limit";
-import requestIdPlugin, { resolveIncomingRequestId } from "./plugins/request-id";
+import requestIdPlugin, { resolveIncomingRequestId } from "./middleware/correlation";
 import requestTimeoutPlugin from "./plugins/request-timeout";
 import { validateAssetConfig } from "./services/assets";
 import authRoutes from "./routes/auth";

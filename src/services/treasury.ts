@@ -52,6 +52,87 @@ export type {
   MultisigVerificationResult,
 };
 
+import { auditTx } from "./audit";
+import { AuditAction } from "./audit-actions";
+
+export interface SignTreasuryProposalParams {
+  proposalId: string;
+  userId: string;
+  actorPublicKey: string;
+  groupId: string;
+}
+
+export async function signTreasuryProposal(
+  params: SignTreasuryProposalParams,
+  txClient?: Prisma.TransactionClient
+): Promise<void> {
+  const runner = async (tx: Prisma.TransactionClient) => {
+    await tx.treasuryProposal.update({
+      where: { id: params.proposalId },
+      data: { status: "SIGNED" },
+    });
+    await auditTx(tx, {
+      userId: params.userId,
+      groupId: params.groupId,
+      actorPublicKey: params.actorPublicKey,
+      action: AuditAction.TREASURY_PROPOSAL_SIGNED,
+      entityType: "treasury_proposal",
+      entityId: params.proposalId,
+      metadata: {
+        proposalId: params.proposalId,
+        signerPublicKey: params.actorPublicKey,
+        outcome: "SUCCESS",
+        timestamp: new Date().toISOString(),
+      },
+    });
+  };
+  if (txClient) {
+    await runner(txClient);
+  } else {
+    await prisma.$transaction(runner);
+  }
+}
+
+export interface RejectTreasuryProposalParams {
+  proposalId: string;
+  userId: string;
+  actorPublicKey: string;
+  groupId: string;
+  reason?: string;
+}
+
+export async function rejectTreasuryProposal(
+  params: RejectTreasuryProposalParams,
+  txClient?: Prisma.TransactionClient
+): Promise<void> {
+  const runner = async (tx: Prisma.TransactionClient) => {
+    await tx.treasuryProposal.update({
+      where: { id: params.proposalId },
+      data: { status: "REJECTED" },
+    });
+    await auditTx(tx, {
+      userId: params.userId,
+      groupId: params.groupId,
+      actorPublicKey: params.actorPublicKey,
+      action: AuditAction.TREASURY_PROPOSAL_REJECT,
+      entityType: "treasury_proposal",
+      entityId: params.proposalId,
+      metadata: {
+        proposalId: params.proposalId,
+        signerPublicKey: params.actorPublicKey,
+        outcome: "REJECTED",
+        reason: params.reason,
+        timestamp: new Date().toISOString(),
+      },
+    });
+  };
+  if (txClient) {
+    await runner(txClient);
+  } else {
+    await prisma.$transaction(runner);
+  }
+}
+
 export interface UpdateTreasurySignersParams {
   groupId: string;
   userId: string;

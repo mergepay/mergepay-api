@@ -602,10 +602,22 @@ export default async function treasuryRoutes(app: FastifyInstance) {
           userId: auth.id,
           groupId: fresh.groupId,
           actorPublicKey: auth.stellarPublicKey,
-          action: AuditAction.TREASURY_CONFIRM,
+          action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
           entityType: "treasury_transaction",
           entityId: id,
+          outcome: "success",
           metadata: { hash, direction: fresh.direction },
+        });
+        await auditTx(tx, {
+          correlationId: req.id,
+          userId: auth.id,
+          groupId: fresh.groupId,
+          actorPublicKey: auth.stellarPublicKey,
+          action: AuditAction.TREASURY_PROPOSAL_SIGNED,
+          entityType: "treasury_transaction",
+          entityId: id,
+          outcome: "success",
+          metadata: { hash, direction: fresh.direction, signedBy: auth.id },
         });
         return { treasuryTransaction: serializeTreasuryTx(updated) };
       },

@@ -282,26 +282,45 @@ type Sep24MemoType = z.infer<typeof sep24MemoTypeSchema>;
  *   - id:   an unsigned 64-bit integer in decimal;
  *   - hash: 32 bytes, base64-encoded (as SEP-24 specifies for hash memos).
  */
+/**
+ * Validate a memo value against the Stellar memo type it will be sent as.
+ * Returns the issue message, or `undefined` when the value is valid.
+ * Shared with the wire-form schemas in src/schemas/sep24.ts so both the
+ * route contract and the parameter helpers apply the same memo rules.
+ */
+export function sep24MemoValueMessage(
+  memo: string,
+  memoType: Sep24MemoType,
+  field: string
+): string | undefined {
+  if (memoType === "text") {
+    if (Buffer.byteLength(memo, "utf8") > MEMO_TEXT_MAX_BYTES) {
+      return `${field} must be at most ${MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo type "text"`;
+    }
+    if (hasControlCharacter(memo)) {
+      return `${field} must not contain control characters`;
+    }
+    return undefined;
+  }
+  if (memoType === "id") {
+    if (!/^\d{1,20}$/.test(memo) || BigInt(memo) > MEMO_ID_MAX) {
+      return `${field} must be an unsigned 64-bit integer for memo type "id"`;
+    }
+    return undefined;
+  }
+  if (!MEMO_HASH_BASE64.test(memo) || Buffer.from(memo, "base64").length !== 32) {
+    return `${field} must be a base64-encoded 32-byte value for memo type "hash"`;
+  }
+  return undefined;
+}
+
 function refineMemoValue(
   memo: string,
   memoType: Sep24MemoType,
   field: string,
   ctx: z.RefinementCtx
 ): void {
-  let message: string | undefined;
-  if (memoType === "text") {
-    if (Buffer.byteLength(memo, "utf8") > MEMO_TEXT_MAX_BYTES) {
-      message = `${field} must be at most ${MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo type "text"`;
-    } else if (hasControlCharacter(memo)) {
-      message = `${field} must not contain control characters`;
-    }
-  } else if (memoType === "id") {
-    if (!/^\d{1,20}$/.test(memo) || BigInt(memo) > MEMO_ID_MAX) {
-      message = `${field} must be an unsigned 64-bit integer for memo type "id"`;
-    }
-  } else if (!MEMO_HASH_BASE64.test(memo) || Buffer.from(memo, "base64").length !== 32) {
-    message = `${field} must be a base64-encoded 32-byte value for memo type "hash"`;
-  }
+  const message = sep24MemoValueMessage(memo, memoType, field);
   if (message) {
     ctx.addIssue({ code: "custom", path: [field], message });
   }
@@ -399,7 +418,7 @@ function validateNativeIssuer<
     refundMemo?: string;
     refundMemoType?: "text" | "id" | "hash";
   }
->(schema: z.ZodType<T>) {
+>(schema: z.ZodType<T, z.ZodTypeDef, unknown>) {
   return schema
     .refine(
       (value) => !(value.assetCode === "XLM" && value.assetIssuer),
@@ -412,9 +431,65 @@ function validateNativeIssuer<
     .superRefine(refineRefundMemoPairing);
 }
 
+/**
+ * SEP-24 wire spellings accepted as aliases for the camelCase body fields, so
+ * a SEP-24-aware wallet can send `asset_code`/`memo_type` while existing
+ * Mergepay clients keep sending `assetCode`/`memoType`. Both are validated,
+ * normalised to camelCase, and any unknown key is still rejected by the
+ * strict object.
+ */
+const SEP24_WIRE_ALIASES: Readonly<Record<string, string>> = {
+  asset_code: "assetCode",
+  asset_issuer: "assetIssuer",
+  memo_type: "memoType",
+  wallet_name: "walletName",
+  refund_address: "refundAddress",
+  refund_memo: "refundMemo",
+  refund_memo_type: "refundMemoType",
+  extra_metadata: "extraMetadata",
+};
+
+/** Whether an alias and its camelCase twin describe the same value. */
+function aliasValuesAgree(camel: string, a: unknown, b: unknown): boolean {
+  if (camel === "assetCode" && typeof a === "string" && typeof b === "string") {
+    return a.toUpperCase() === b.toUpperCase();
+  }
+  return a === b;
+}
+
+/**
+ * Normalise wire aliases onto their camelCase field before the strict object
+ * check. Supplying both spellings is accepted only when they agree; a
+ * contradiction is reported on the camelCase field rather than choosing one
+ * silently.
+ */
+function normalizeSep24Aliases(input: unknown, ctx: z.RefinementCtx): unknown {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return input;
+  }
+  const record: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+  for (const [snake, camel] of Object.entries(SEP24_WIRE_ALIASES)) {
+    if (!(snake in record)) continue;
+    const snakeValue = record[snake];
+    if (camel in record && record[camel] !== undefined) {
+      if (!aliasValuesAgree(camel, record[camel], snakeValue)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [camel],
+          message: `${camel} and ${snake} must not disagree when both are supplied`,
+        });
+      }
+    } else {
+      record[camel] = snakeValue;
+    }
+    delete record[snake];
+  }
+  return record;
+}
+
 /** Strict request schema for starting either SEP-24 interactive flow. */
 export const sep24InteractiveRequestSchema = validateNativeIssuer(
-  z.object(sharedFields).strict()
+  z.preprocess(normalizeSep24Aliases, z.object(sharedFields).strict())
 );
 
 /** Deposit initiation uses the shared interactive request contract. */
@@ -425,7 +500,10 @@ export const sep24DepositRequestSchema = sep24InteractiveRequestSchema;
  * withdrawal must include the amount that is being settled.
  */
 export const sep24WithdrawRequestSchema = validateNativeIssuer(
-  z.object({ ...sharedFields, amount: sep24AmountSchema }).strict()
+  z.preprocess(
+    normalizeSep24Aliases,
+    z.object({ ...sharedFields, amount: sep24AmountSchema }).strict()
+  )
 );
 
 export type Sep24InteractiveRequest = z.infer<typeof sep24InteractiveRequestSchema>;

@@ -53,7 +53,7 @@ export type {
 };
 
 import { logActionTx } from "./audit";
-import { AUDIT_ACTIONS } from "./audit-actions";
+import { AuditAction } from "./audit-actions";
 
 export interface SignTreasuryProposalParams {
   proposalId: string;
@@ -71,21 +71,21 @@ export async function signTreasuryProposal(
       where: { id: params.proposalId },
       data: { status: "SIGNED" },
     });
-    await logActionTx(
-      {
-        action: AUDIT_ACTIONS.TREASURY_PROPOSAL_SIGNED ?? "TREASURY_PROPOSAL_SIGNED",
-        userId: params.userId,
-        actorPublicKey: params.actorPublicKey,
-        groupId: params.groupId,
-        metadata: {
-          proposalId: params.proposalId,
-          signerPublicKey: params.actorPublicKey,
-          outcome: "SUCCESS",
-          timestamp: new Date().toISOString(),
-        },
+    await logActionTx({
+      correlationId: "",
+      userId: params.userId,
+      groupId: params.groupId,
+      actorPublicKey: params.actorPublicKey,
+      action: AuditAction.TREASURY_PROPOSAL_SIGNED,
+      entityType: "treasury_proposal",
+      entityId: params.proposalId,
+      metadata: {
+        proposalId: params.proposalId,
+        signerPublicKey: params.actorPublicKey,
+        outcome: "SUCCESS",
+        timestamp: new Date().toISOString(),
       },
-      tx
-    );
+    }, tx);
   };
   if (txClient) {
     await runner(txClient);
@@ -111,22 +111,22 @@ export async function rejectTreasuryProposal(
       where: { id: params.proposalId },
       data: { status: "REJECTED" },
     });
-    await logActionTx(
-      {
-        action: AUDIT_ACTIONS.TREASURY_PROPOSAL_REJECTED ?? "TREASURY_PROPOSAL_REJECTED",
-        userId: params.userId,
-        actorPublicKey: params.actorPublicKey,
-        groupId: params.groupId,
-        metadata: {
-          proposalId: params.proposalId,
-          signerPublicKey: params.actorPublicKey,
-          outcome: "REJECTED",
-          reason: params.reason,
-          timestamp: new Date().toISOString(),
-        },
+    await logActionTx({
+      correlationId: "",
+      userId: params.userId,
+      groupId: params.groupId,
+      actorPublicKey: params.actorPublicKey,
+      action: AuditAction.TREASURY_PROPOSAL_REJECTED,
+      entityType: "treasury_proposal",
+      entityId: params.proposalId,
+      metadata: {
+        proposalId: params.proposalId,
+        signerPublicKey: params.actorPublicKey,
+        outcome: "REJECTED",
+        reason: params.reason,
+        timestamp: new Date().toISOString(),
       },
-      tx
-    );
+    }, tx);
   };
   if (txClient) {
     await runner(txClient);

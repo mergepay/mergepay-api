@@ -16,8 +16,21 @@ import {
   classifyHorizonError,
   isRetrySuccess,
   withHorizonRetry,
+  type HorizonErrorCategory,
   type HorizonRetryPolicy,
 } from "./horizon-retry";
+
+/** What a caller needs to log one gated submission retry. */
+export interface SubmitRetryInfo {
+  /** Attempt that just failed (1-based). */
+  attempt: number;
+  /** Backoff before the next attempt, in milliseconds. */
+  delayMs: number;
+  /** How the failure was classified: transient or indeterminate. */
+  category: HorizonErrorCategory;
+  /** The error that caused the retry; callers sanitize before logging. */
+  error: unknown;
+}
 
 export interface SubmitWithBackoffOptions {
   /** Hex hash the envelope submits under. */
@@ -27,7 +40,7 @@ export interface SubmitWithBackoffOptions {
   /** Resolves `null` while the transaction is not on the ledger. */
   lookup: (hash: string) => Promise<{ successful: boolean } | null>;
   policy: HorizonRetryPolicy;
-  onRetry?: (attempt: number, delayMs: number) => void;
+  onRetry?: (info: SubmitRetryInfo) => void;
   delay?: (ms: number) => Promise<void>;
 }
 
@@ -50,7 +63,13 @@ export async function submitWithBackoff(options: SubmitWithBackoffOptions): Prom
       alreadyApplied = found.successful;
       return false;
     },
-    onRetry: (_error, attempt, delayMs) => onRetry?.(attempt, delayMs),
+    onRetry: (error, attempt, delayMs) =>
+      onRetry?.({
+        attempt,
+        delayMs,
+        category: classifyHorizonError(error),
+        error,
+      }),
   });
 
   if (isRetrySuccess(outcome)) return outcome.value;

@@ -35,6 +35,8 @@ export {
   sep24SessionParamsSchema,
   sep24SessionQuerySchema,
   sep24StellarTransactionHashSchema,
+  parseSep24TransactionHistoryQuery,
+  sep24TransactionHistoryQuerySchema,
   sep24TransactionQuerySchema,
   sep24TransactionsQuerySchema,
   sep24WithdrawalParamsSchema,
@@ -48,6 +50,7 @@ export {
   type Sep24DepositRequest,
   type Sep24SessionParams,
   type Sep24SessionQuery,
+  type Sep24TransactionHistoryQuery,
   type Sep24TransactionQuery,
   type Sep24TransactionsQuery,
   type Sep24WithdrawalParams,
@@ -68,7 +71,9 @@ import {
   sep24MemoSchema,
   sep24MemoTypeSchema,
   sep24MemoValueMessage,
+  sep24NoParamsSchema,
   sep24StellarTransactionHashSchema,
+  sep24TransactionHistoryQuerySchema,
 } from "../validations/sep24";
 
 /**
@@ -129,6 +134,84 @@ export const validateSep24Withdraw = validateRequest({
   body: sep24WithdrawRequestSchema,
 });
 
+/**
+ * Request validation middleware for SEP-24 transaction history queries
+ * (`GET /api/sep24/transactions`) (#1286).
+ *
+ * Validates path params and query parameters (`asset_code`, `account`,
+ * `limit`, `cursor`, `kind`, `order`, `status`, `lang`, `startDate`, `endDate`)
+ * with Zod before the route handler touches the database.
+ */
+export const sep24TransactionHistoryValidationMiddleware = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24TransactionHistoryQuerySchema,
+});
+
+/**
+ * Strict Zod schema for SEP-24 deposit asset & account parameters (#1291).
+ *
+ * Validates `asset_code`, `asset_issuer`, `amount`, and `account` in SEP-24
+ * wire format, rejecting malformed asset codes, non-StrKey Stellar public keys,
+ * non-positive or >7-decimal amounts, and issuers supplied for native XLM.
+ */
+export const sep24DepositAssetParamsSchema = z
+  .object({
+    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
+    asset_issuer: sep24AccountSchema.nullable().optional(),
+    amount: sep24AmountSchema.optional(),
+    account: sep24AccountSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.asset_code === "XLM" || data.asset_code === "NATIVE") && data.asset_issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "Native XLM does not accept an asset_issuer",
+      });
+    }
+  });
+
+/**
+ * Strict Zod schema for SEP-24 withdrawal asset & account parameters (#1291).
+ * Requires `amount` in addition to `asset_code`.
+ */
+export const sep24WithdrawAssetParamsSchema = z
+  .object({
+    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
+    asset_issuer: sep24AccountSchema.nullable().optional(),
+    amount: sep24AmountSchema,
+    account: sep24AccountSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.asset_code === "XLM" || data.asset_code === "NATIVE") && data.asset_issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "Native XLM does not accept an asset_issuer",
+      });
+    }
+  });
+
+export type Sep24DepositAssetParams = z.infer<typeof sep24DepositAssetParamsSchema>;
+export type Sep24WithdrawAssetParams = z.infer<typeof sep24WithdrawAssetParamsSchema>;
+
+/**
+ * Fastify preHandler guard ensuring SEP-24 deposit/withdrawal asset parameters
+ * (`assetCode`, `assetIssuer`, `amount`, `account`) pass strict Zod validation
+ * before reaching the anchor service layer (#1291).
+ */
+export const sep24DepositAssetGuard = validateRequest({
+  query: sep24InitQuerySchema,
+  body: sep24DepositAssetParamsSchema,
+});
+
+export const sep24WithdrawAssetGuard = validateRequest({
+  query: sep24InitQuerySchema,
+  body: sep24WithdrawAssetParamsSchema,
+});
+
 export const validateSep24DepositMiddleware = validateSep24Deposit;
 export const validateSep24WithdrawMiddleware = validateSep24Withdraw;
 /** Aliases for explicit middleware naming (#867). */
@@ -141,6 +224,86 @@ export const sep24WithdrawValidationMiddleware = validateSep24Withdraw;
 export const sep24DepositInitiationSchema = z.object({
   query: sep24InitQuerySchema.optional(),
   body: sep24DepositRequestSchema,
+});
+
+const SEP24_INIT_MEMO_TEXT_MAX_BYTES = 28;
+const SEP24_INIT_MEMO_ID_MAX = 18446744073709551615n;
+const SEP24_INIT_MEMO_HASH_RE = /^[A-Za-z0-9+/]{43}=$/;
+
+/**
+ * Strict Zod schema for SEP-24 deposit initiate wire payloads (#1290).
+ *
+ * Enforces alphanumeric `asset_code` (1–12 chars), a valid 56-char `G…` StrKey
+ * `account`, positive 7-decimal `amount`, and paired Stellar `memo` / `memo_type`.
+ */
+export const sep24DepositInitiateSchema = z
+  .object({
+    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
+    account: sep24AccountSchema,
+    asset_issuer: sep24AccountSchema.nullable().optional(),
+    amount: sep24AmountSchema.optional(),
+    memo: sep24MemoSchema,
+    memo_type: sep24MemoTypeSchema.optional(),
+    lang: sep24LangSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.asset_code === "XLM" || data.asset_code === "NATIVE") && data.asset_issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "XLM is a native asset and does not take an asset_issuer",
+      });
+    }
+    if (data.memo && !data.memo_type) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["memo_type"],
+        message: "memo_type is required when memo is supplied",
+      });
+    }
+    if (data.memo_type && !data.memo) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["memo"],
+        message: "memo is required when memo_type is supplied",
+      });
+    }
+    if (data.memo && data.memo_type) {
+      if (data.memo_type === "text") {
+        if (Buffer.byteLength(data.memo, "utf8") > SEP24_INIT_MEMO_TEXT_MAX_BYTES) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["memo"],
+            message: `memo must be at most ${SEP24_INIT_MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo_type "text"`,
+          });
+        }
+      } else if (data.memo_type === "id") {
+        if (!/^\d{1,20}$/.test(data.memo) || BigInt(data.memo) > SEP24_INIT_MEMO_ID_MAX) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["memo"],
+            message: 'memo must be an unsigned 64-bit integer for memo_type "id"',
+          });
+        }
+      } else if (
+        !SEP24_INIT_MEMO_HASH_RE.test(data.memo) ||
+        Buffer.from(data.memo, "base64").length !== 32
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["memo"],
+          message: 'memo must be a base64-encoded 32-byte value for memo_type "hash"',
+        });
+      }
+    }
+  });
+
+export type Sep24DepositInitiateInput = z.infer<typeof sep24DepositInitiateSchema>;
+
+export const sep24DepositInitiateValidationMiddleware = validateRequest({
+  query: sep24InitQuerySchema,
+  body: sep24DepositInitiateSchema,
 });
 
 /**
@@ -232,7 +395,7 @@ const sep24DepositWireParamsSchema = z
         message: "asset_code is required",
       });
     }
-    if (data.assetCode === "XLM" && data.assetIssuer) {
+    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["asset_issuer"],
@@ -324,7 +487,7 @@ const sep24WithdrawWireParamsSchema = z
         message: "amount is required for withdrawal",
       });
     }
-    if (data.assetCode === "XLM" && data.assetIssuer) {
+    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["asset_issuer"],

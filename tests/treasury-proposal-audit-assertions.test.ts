@@ -33,6 +33,7 @@ const h = vi.hoisted(() => {
     auditLog: model(),
     webhook: model(),
     webhookDelivery: model(),
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),
@@ -311,6 +312,7 @@ describe("proposal signature audit records", () => {
         userId: "u_treasury",
         metadata: expect.objectContaining({
           outcome: "success",
+          previousSignatureCount: 0,
           signerPublicKey: treasury.publicKey(),
           txHash: row.txHash,
           signatureCount: 1,
@@ -341,6 +343,8 @@ describe("proposal signature audit records", () => {
         metadata: expect.objectContaining({
           outcome: "success",
           txHash: row.txHash,
+          previousStatus: "submitted",
+          status: "confirmed",
           stellarTxHash: "hash_xyz",
           signatureCount: 1,
           threshold: 1,
@@ -352,24 +356,60 @@ describe("proposal signature audit records", () => {
   it("writes a failure audit and no submitted row when Stellar rejects the transaction", async () => {
     const { signedXdr } = setupSignable(1);
     const { stellar } = await import("../src/services/stellar");
-    vi.mocked(stellar.submitSigned).mockRejectedValueOnce(new Error("txFailed"));
+    vi.mocked(stellar.submitSigned).mockRejectedValueOnce(new Error(`txFailed ${signedXdr}`));
 
     await expect(
       treasuryProposalsService.submitSignatures(signArgs(signedXdr))
     ).rejects.toThrow();
 
     expect(auditActions()).not.toContain("treasury.proposal.submitted");
-    expect(auditActions()).toContain("treasury.proposal.failed");
+    expect(auditActions().filter((a) => a === "treasury.proposal.failed")).toHaveLength(1);
+    expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain(signedXdr);
     expect(prisma.auditLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         action: "treasury.proposal.failed",
         entityId: "prop_1",
         metadata: expect.objectContaining({
           outcome: "failure",
-          reason: "txFailed",
+          actorPublicKey: treasury.publicKey(),
+          previousStatus: "pending",
+          status: "failed",
+          reason: "UPSTREAM_ERROR",
         }),
       }),
     });
+  });
+
+  it("does not classify a failed submission audit as a Stellar rejection", async () => {
+    const { signedXdr } = setupSignable(1);
+    const { stellar } = await import("../src/services/stellar");
+    const { Errors } = await import("../src/errors");
+    vi.mocked(stellar.submitSigned).mockResolvedValueOnce("accepted");
+    const error = Errors.upstream("audit store down");
+    prisma.auditLog.create.mockResolvedValueOnce({}).mockRejectedValueOnce(error);
+
+    await expect(
+      treasuryProposalsService.submitSignatures(signArgs(signedXdr))
+    ).rejects.toBe(error);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(auditActions()).not.toContain("treasury.proposal.failed");
+  });
+
+  it("does not overwrite a concurrent confirmation after rollback", async () => {
+    const { row, signedXdr } = setupSignable(1);
+    const { stellar } = await import("../src/services/stellar");
+    vi.mocked(stellar.submitSigned).mockRejectedValueOnce(new Error("rejected"));
+    prisma.treasuryProposal.findUnique
+      .mockResolvedValueOnce(row)
+      .mockResolvedValueOnce(row)
+      .mockResolvedValueOnce({ ...row, status: "confirmed" });
+
+    await expect(
+      treasuryProposalsService.submitSignatures(signArgs(signedXdr))
+    ).rejects.toThrow("rejected");
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+    expect(prisma.treasuryProposal.update).toHaveBeenCalledTimes(1);
+    expect(auditActions()).not.toContain("treasury.proposal.failed");
   });
 
   it("writes no audit row for a duplicate signature", async () => {

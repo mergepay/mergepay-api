@@ -30,7 +30,13 @@ import { createLogger } from "../lib/logger";
 import { validateAssetSpec, assetConfigToSpec } from "./assets";
 import { submitWithBackoff } from "./submit-with-backoff";
 import { withTimeout, toProviderError } from "./timeout";
-import { defaultReadPolicy, logRetryAttempt, withRetry, type RetryPolicy } from "./retry";
+import {
+  defaultReadPolicy,
+  logRetryAttempt,
+  upstreamStatusOf,
+  withRetry,
+  type RetryPolicy,
+} from "./retry";
 import {
   INTENT_VALIDITY_SECONDS,
   assertTimeBoundsMatchIntent,
@@ -653,8 +659,9 @@ export function parseSignedPaymentXdr(
  * backoff. See {@link submitWithBackoff} for why a retry cannot pay twice.
  */
 function submitEnvelope(tx: Transaction): Promise<string> {
+  const hash = tx.hash().toString("hex");
   return submitWithBackoff({
-    hash: tx.hash().toString("hex"),
+    hash,
     submit: async () => {
       const res = await withTimeout(
         "Horizon.submitTransaction",
@@ -663,10 +670,28 @@ function submitEnvelope(tx: Transaction): Promise<string> {
       );
       return res.hash;
     },
-    lookup: (hash) => stellar.getTransaction(hash),
+    lookup: (txHash) => stellar.getTransaction(txHash),
     policy: defaultReadPolicy(),
-    onRetry: (attempt, delayMs) => {
-      log.warn({ provider: "horizon", attempt, delayMs }, "Retrying transaction submission");
+    onRetry: (info) => {
+      // Log enough to correlate and classify a stuck submission without ever
+      // writing the raw provider response or envelope bytes: only the safe
+      // category, HTTP status, and allow-listed Stellar result codes.
+      const status = upstreamStatusOf(info.error);
+      const resultCodes = extractHorizonResultCodes(info.error);
+      log.warn(
+        {
+          provider: "horizon",
+          operation: "Horizon.submitTransaction",
+          attempt: info.attempt,
+          nextAttempt: info.attempt + 1,
+          delayMs: info.delayMs,
+          hash,
+          category: info.category,
+          ...(status !== null ? { httpStatus: status } : {}),
+          ...(resultCodes.length > 0 ? { resultCodes: resultCodes.join(",") } : {}),
+        },
+        "Retrying transaction submission"
+      );
     },
   });
 }

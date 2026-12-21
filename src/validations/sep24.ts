@@ -144,13 +144,31 @@ const sep24StatusSchema = z.enum(
 
 export const sep24TransactionsQuerySchema = paginationQuerySchema.extend({
   kind: z.enum(["deposit", "withdrawal"]).optional(),
-  asset_code: assetCodeSchema.optional(),
+  asset_code: assetCodeSchema
+    .transform((value) => value.toUpperCase())
+    .optional(),
+  account: stellarPublicKeySchema.optional(),
   status: sep24StatusSchema.optional(),
   lang: sep24LangSchema.optional(),
   ...dateRangeQueryShape,
 });
 
 export type Sep24TransactionsQuery = z.infer<typeof sep24TransactionsQuerySchema>;
+
+/** Canonical Zod schema for SEP-24 interactive deposit/withdrawal history queries (#1286). */
+export const sep24TransactionHistoryQuerySchema = sep24TransactionsQuerySchema;
+
+export type Sep24TransactionHistoryQuery = Sep24TransactionsQuery;
+
+/**
+ * Safely parse and normalize SEP-24 transaction history query parameters
+ * (`asset_code`, `account`, `limit`, `cursor`, `kind`, etc.) with strict types.
+ */
+export function parseSep24TransactionHistoryQuery(
+  query: unknown
+): Sep24TransactionHistoryQuery {
+  return sep24TransactionHistoryQuerySchema.parse(query ?? {});
+}
 
 /** Query for Mergepay's authenticated `GET /anchors/sessions` list. */
 export const anchorSessionListQuerySchema = paginationQuerySchema.extend({
@@ -421,7 +439,7 @@ function validateNativeIssuer<
 >(schema: z.ZodType<T>) {
   return schema
     .refine(
-      (value) => !(value.assetCode === "XLM" && value.assetIssuer),
+      (value) => !((value.assetCode === "XLM" || value.assetCode === "NATIVE") && value.assetIssuer),
       {
         message: "XLM is a native asset and does not take an issuer",
         path: ["assetIssuer"],

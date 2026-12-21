@@ -29,23 +29,26 @@ import {
 } from "../lib/pagination";
 import { composeWhere, dateRangeWhere } from "../schemas/common";
 import { rateLimited } from "../lib/rate-limit";
-import { openApiBody } from "../lib/openapi";
+import { openApiBody, openApiErrorResponses } from "../lib/openapi";
 import {
   applySep24Callback,
   sep24CallbackSchema,
   verifyAnchorToken,
 } from "../services/sep24-anchor-token";
 import {
+  parseSep24TransactionHistoryQuery,
   sep24CallbackQuerySchema,
   sep24DepositRequestSchema,
   sep24InitQuerySchema,
   sep24NoParamsSchema,
   sep24TransactionQuerySchema,
-  sep24TransactionsQuerySchema,
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
+  sep24DepositAssetGuard,
   sep24DepositValidationMiddleware,
+  sep24TransactionHistoryValidationMiddleware,
+  sep24WithdrawAssetGuard,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
 
@@ -126,6 +129,9 @@ interface Sep24SessionRow {
   updatedAt: Date;
 }
 
+/** Rate-limit route option wired onto SEP-24 deposit/withdraw initiation endpoints (#1290). */
+export const sep24DepositInitiateRateLimit = rateLimited("anchorInit");
+
 export default async function sep24Routes(app: FastifyInstance) {
   // SEP-24 rate limits (#1026). The global budget is 100 requests per window
   // (`RATE_LIMIT_GLOBAL_MAX`); every route here is deliberately tighter.
@@ -137,7 +143,7 @@ export default async function sep24Routes(app: FastifyInstance) {
   //  - `sep24Callback` is 10/window: this endpoint is unauthenticated until the
   //    anchor JWT is verified, and callbacks retry, so its IP-keyed bucket must
   //    be narrow without punishing legitimate anchor retries.
-  const initLimit = rateLimited("anchorInit");
+  const initLimit = sep24DepositInitiateRateLimit;
   const pollLimit = rateLimited("anchorPoll");
 
   app.post(
@@ -164,6 +170,7 @@ export default async function sep24Routes(app: FastifyInstance) {
               challenge: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
@@ -173,7 +180,7 @@ export default async function sep24Routes(app: FastifyInstance) {
       sep24InitQuerySchema.parse(req.query ?? {});
 
       const { session, challenge } = await initiateSep24Deposit({
-        body: req.body,
+        body: sep24DepositRequestSchema.parse(req.body),
         actor: auth,
         correlationId: req.id,
       });
@@ -203,6 +210,7 @@ export default async function sep24Routes(app: FastifyInstance) {
               challenge: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
@@ -212,7 +220,7 @@ export default async function sep24Routes(app: FastifyInstance) {
       sep24InitQuerySchema.parse(req.query ?? {});
 
       const { session, challenge } = await initiateSep24Withdrawal({
-        body: req.body,
+        body: sep24WithdrawRequestSchema.parse(req.body),
         actor: auth,
         correlationId: req.id,
       });
@@ -293,14 +301,14 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.get(
     "/sep24/transactions",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24TransactionHistoryValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "List SEP-24 transactions for status polling",
         description:
           "Returns the caller's SEP-24 transaction objects, newest first. " +
-          "Accepts the shared pagination parameters — `limit` (1-100, default 50), `cursor`, `order` (asc|desc) — plus SEP-24's `kind` (deposit|withdrawal), `asset_code`, `lang`, and the additive `status`, `startDate`, `endDate` filters. Keyset-paginated.",
+          "Accepts the shared pagination parameters — `limit` (1-100, default 50), `cursor`, `order` (asc|desc) — plus SEP-24's `kind` (deposit|withdrawal), `asset_code`, `account`, `lang`, and the additive `status`, `startDate`, `endDate` filters. Keyset-paginated.",
         // No `querystring` schema, unlike this file's other routes: ajv runs
         // with coercion off (src/app.ts), so a documented `limit` of
         // `type: "integer"` would judge the string `"2"` a query string
@@ -343,10 +351,18 @@ export default async function sep24Routes(app: FastifyInstance) {
         order,
         kind,
         asset_code,
+        account,
         status,
         startDate,
         endDate,
-      } = sep24TransactionsQuerySchema.parse(req.query ?? {});
+      } = parseSep24TransactionHistoryQuery(req.query);
+
+      if (account && account !== auth.stellarPublicKey) {
+        throw Errors.forbidden(
+          "Cannot query SEP-24 transaction history for another Stellar account"
+        );
+      }
+
       const position = requireCursor(cursor);
 
       // The `kind` filter is the view's normalisation written as a query, not

@@ -44,7 +44,7 @@ import {
   sep24DepositValidationMiddleware,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
-import { openApiBody, openApiEnvelope, openApiIdParams } from "../lib/openapi";
+import { openApiBody, openApiEnvelope, openApiErrorResponses, openApiIdParams } from "../lib/openapi";
 
 export default async function anchorRoutes(app: FastifyInstance) {
   // Every anchor route that reaches an anchor gets an explicit budget so a
@@ -159,6 +159,7 @@ export default async function anchorRoutes(app: FastifyInstance) {
               challenge: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
@@ -190,6 +191,7 @@ export default async function anchorRoutes(app: FastifyInstance) {
               challenge: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },

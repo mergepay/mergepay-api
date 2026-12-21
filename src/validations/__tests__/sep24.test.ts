@@ -6,7 +6,7 @@
  * invalid inputs before they reach the database.
  */
 import { describe, it, expect } from "vitest";
-import { sep24TransactionsQuerySchema } from "../sep24";
+import { sep24TransactionsQuerySchema, sep24DepositRequestSchema, sep24WithdrawRequestSchema } from "../sep24";
 
 describe("sep24TransactionsQuerySchema — valid inputs", () => {
   it("accepts an empty query and applies pagination defaults", () => {
@@ -55,7 +55,58 @@ describe("sep24TransactionsQuerySchema — valid inputs", () => {
 
     expect(result.success).toBe(true);
   });
+});
 
+describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
+  it("validates valid deposit request parameters", () => {
+    const validDeposit = {
+      assetCode: "USDC",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      amount: "100.00",
+    };
+    const parsed = sep24DepositRequestSchema.safeParse(validDeposit);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("rejects deposit request with invalid asset code", () => {
+    const invalid = {
+      assetCode: "INVALIDTOOLONG",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    };
+    const parsed = sep24DepositRequestSchema.safeParse(invalid);
+    expect(parsed.success).toBe(false);
+  });
+
+  it("rejects deposit request with malformed Stellar account address", () => {
+    const invalid = {
+      assetCode: "USDC",
+      account: "BADACCOUNT",
+    };
+    const parsed = sep24DepositRequestSchema.safeParse(invalid);
+    expect(parsed.success).toBe(false);
+  });
+
+  it("validates valid withdrawal request parameters", () => {
+    const validWithdraw = {
+      assetCode: "XLM",
+      amount: "50.5",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    };
+    const parsed = sep24WithdrawRequestSchema.safeParse(validWithdraw);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("rejects withdrawal request missing required amount", () => {
+    const invalid = {
+      assetCode: "XLM",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    };
+    const parsed = sep24WithdrawRequestSchema.safeParse(invalid);
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe("sep24TransactionsQuerySchema — limit and pagination", () => {
   it("accepts a string limit and coerces it to a number", () => {
     const result = sep24TransactionsQuerySchema.safeParse({ limit: "10" });
 

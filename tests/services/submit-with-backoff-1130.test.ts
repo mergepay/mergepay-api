@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { submitWithBackoff } from "../../src/services/submit-with-backoff";
+import { TimeoutError } from "../../src/services/timeout";
 
 const policy = { maxAttempts: 3, initialDelayMs: 100, maxDelayMs: 1_000, jitterRatio: 0 };
 const httpError = (status: number) => Object.assign(new Error(`HTTP ${status}`), { response: { status } });
@@ -67,5 +68,26 @@ describe("submitWithBackoff (#1130)", () => {
 
     await expect(result).rejects.toBe(error);
     expect(submit).toHaveBeenCalledTimes(3);
+  });
+
+  it("passes the failed error and its category to onRetry", async () => {
+    const transient = httpError(503);
+    const timeout = new TimeoutError("Horizon.submitTransaction", 100);
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(transient)
+      .mockRejectedValueOnce(timeout)
+      .mockResolvedValue("abc");
+    const onRetry = vi.fn();
+    const delay = vi.fn(async () => {});
+
+    await expect(
+      submitWithBackoff({ hash: "abc", submit, lookup: async () => null, policy, delay, onRetry })
+    ).resolves.toBe("abc");
+
+    expect(onRetry.mock.calls).toEqual([
+      [{ attempt: 1, delayMs: 100, category: "transient", error: transient }],
+      [{ attempt: 2, delayMs: 200, category: "indeterminate", error: timeout }],
+    ]);
   });
 });

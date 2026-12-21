@@ -147,7 +147,16 @@ function invalidChallenge(): never {
  * `readChallenge`), so it reveals nothing a forger could not already know —
  * this server's network is public in its stellar.toml.
  */
-function networkMismatch(): never {
+function networkMismatch(account?: string): never {
+  if (account) {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: account,
+      outcome: "failure",
+      metadata: { reason: "network_mismatch" },
+    });
+  }
   throw Errors.challengeNetworkMismatch(
     "Authentication challenge was issued for a different Stellar network. Request a new challenge from this server and sign it for its network.",
     { networkPassphrase: config.networkPassphrase }
@@ -159,7 +168,20 @@ function networkMismatch(): never {
  * domain it no longer authenticates for — e.g. one issued before
  * SEP10_HOME_DOMAIN changed.
  */
-function homeDomainMismatch(): never {
+function homeDomainMismatch(account?: string, receivedDomain?: string): never {
+  if (account) {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: account,
+      outcome: "failure",
+      metadata: {
+        reason: "home_domain_mismatch",
+        expectedHomeDomain: config.SEP10_HOME_DOMAIN,
+        ...(receivedDomain ? { receivedHomeDomain: receivedDomain } : {}),
+      },
+    });
+  }
   throw Errors.challengeHomeDomainMismatch(
     "Authentication challenge was issued for a different home domain. Request a new challenge from this server.",
     { homeDomain: config.SEP10_HOME_DOMAIN }
@@ -201,6 +223,40 @@ function challengeStoreUnavailable(): never {
   );
 }
 
+export interface ChallengeTimeBoundsOptions {
+  now?: Date;
+  clockSkewToleranceSeconds?: number;
+  maxValiditySeconds?: number;
+}
+
+export type ChallengeTimeBoundsInspection =
+  | {
+      valid: true;
+      serverTime: number;
+      minTime: number;
+      maxTime: number;
+      remainingSeconds: number;
+      clockSkewToleranceSeconds: number;
+      challengeValiditySeconds: number;
+    }
+  | {
+      valid: false;
+      reason: "invalid_bounds" | "expired" | "not_yet_valid" | "window_too_long";
+      serverTime: number;
+      minTime: number | null;
+      maxTime: number | null;
+      clockSkewToleranceSeconds: number;
+      challengeValiditySeconds: number;
+    };
+
+interface ChallengeWindowDetails {
+  challengeValiditySeconds: number;
+  clockSkewToleranceSeconds: number;
+  serverTime?: number;
+  minTime?: number;
+  maxTime?: number;
+}
+
 /**
  * The challenge was structurally valid and correctly signed but arrived after
  * its validity window closed — rejected with its own error so a client can
@@ -208,18 +264,18 @@ function challengeStoreUnavailable(): never {
  * structure of the transaction-intent expiry path (INTENT_EXPIRED,
  * src/lib/time-bounds.ts).
  */
-function expiredChallenge(account?: string): never {
+function expiredChallenge(account?: string, challengeValiditySeconds = CHALLENGE_VALIDITY_SECONDS): never {
   if (account) {
     void audit({
       action: AuditAction.AUTH_CHALLENGE_EXPIRED,
       entityType: "auth_challenge",
       entityId: account,
-      metadata: { challengeValiditySeconds: CHALLENGE_VALIDITY_SECONDS },
+      metadata: { challengeValiditySeconds },
     });
   }
   throw Errors.challengeExpired(
     "Authentication challenge has expired. Request a new challenge and sign it promptly.",
-    { challengeValiditySeconds: CHALLENGE_VALIDITY_SECONDS }
+    { challengeValiditySeconds }
   );
 }
 
@@ -257,15 +313,108 @@ function isValidAccount(account: string): boolean {
  * structural failures below — without ever revealing *which* structural
  * detail disagreed.
  */
-function invalidChallengeWindow(reason: "not_yet_valid" | "window_too_long"): never {
+function invalidChallengeWindow(
+  reason: "not_yet_valid" | "window_too_long",
+  account?: string,
+  details?: ChallengeWindowDetails
+): never {
+  if (account) {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: account,
+      outcome: "failure",
+      metadata: { reason },
+    });
+  }
+  const payload: ChallengeWindowDetails = details ?? {
+    challengeValiditySeconds: CHALLENGE_VALIDITY_SECONDS,
+    clockSkewToleranceSeconds: CLOCK_SKEW_TOLERANCE_SECONDS,
+  };
   if (reason === "not_yet_valid") {
     throw Errors.challengeNotYetValid(
-      "Authentication challenge is not valid yet. Request a new challenge and sign it promptly."
+      "Authentication challenge is not valid yet. Request a new challenge and sign it promptly.",
+      payload
     );
   }
   throw Errors.challengeWindowTooLong(
-    "Authentication challenge window is longer than this server issues. Request a new challenge."
+    "Authentication challenge window is longer than this server issues. Request a new challenge.",
+    payload
   );
+}
+
+/**
+ * Pure inspection of a SEP-10 challenge's time bounds against server time with
+ * configurable clock-skew tolerance and maximum window duration.
+ */
+export function inspectChallengeTimeBounds(
+  bounds: TimeBounds | null,
+  options: ChallengeTimeBoundsOptions = {}
+): ChallengeTimeBoundsInspection {
+  const currentSeconds = nowSeconds(options.now ?? new Date());
+  const skewSeconds = Math.max(
+    0,
+    Math.floor(options.clockSkewToleranceSeconds ?? CLOCK_SKEW_TOLERANCE_SECONDS)
+  );
+  const maxValiditySeconds = options.maxValiditySeconds ?? CHALLENGE_VALIDITY_SECONDS;
+
+  const minTime = safeEpochSeconds(bounds?.minTime);
+  const maxTime = safeEpochSeconds(bounds?.maxTime);
+  if (minTime === null || maxTime === null || minTime <= 0 || maxTime <= 0 || minTime > maxTime) {
+    return {
+      valid: false,
+      reason: "invalid_bounds",
+      serverTime: currentSeconds,
+      minTime,
+      maxTime,
+      clockSkewToleranceSeconds: skewSeconds,
+      challengeValiditySeconds: maxValiditySeconds,
+    };
+  }
+
+  if (maxTime + skewSeconds <= currentSeconds) {
+    return {
+      valid: false,
+      reason: "expired",
+      serverTime: currentSeconds,
+      minTime,
+      maxTime,
+      clockSkewToleranceSeconds: skewSeconds,
+      challengeValiditySeconds: maxValiditySeconds,
+    };
+  }
+  if (minTime > currentSeconds + skewSeconds) {
+    return {
+      valid: false,
+      reason: "not_yet_valid",
+      serverTime: currentSeconds,
+      minTime,
+      maxTime,
+      clockSkewToleranceSeconds: skewSeconds,
+      challengeValiditySeconds: maxValiditySeconds,
+    };
+  }
+  if (maxTime > minTime + maxValiditySeconds + skewSeconds) {
+    return {
+      valid: false,
+      reason: "window_too_long",
+      serverTime: currentSeconds,
+      minTime,
+      maxTime,
+      clockSkewToleranceSeconds: skewSeconds,
+      challengeValiditySeconds: maxValiditySeconds,
+    };
+  }
+
+  return {
+    valid: true,
+    serverTime: currentSeconds,
+    minTime,
+    maxTime,
+    remainingSeconds: maxTime - currentSeconds,
+    clockSkewToleranceSeconds: skewSeconds,
+    challengeValiditySeconds: maxValiditySeconds,
+  };
 }
 
 /**
@@ -278,7 +427,7 @@ function invalidChallengeWindow(reason: "not_yet_valid" | "window_too_long"): ne
  *
  *  1. No usable bounds, or an unbounded envelope (`maxTime` 0) — rejected.
  *     A challenge that never expires is not one this server built.
- *  2. `maxTime` elapsed, granting `CLOCK_SKEW_TOLERANCE_SECONDS` of skew —
+ *  2. `maxTime` elapsed, granting clock-skew tolerance —
  *     CHALLENGE_EXPIRED. The one failure a client can fix without debugging.
  *  3. `minTime` not yet reached, granting the same skew — the window's floor.
  *  4. A window longer than `CHALLENGE_VALIDITY_SECONDS` (skew granted on top)
@@ -291,31 +440,28 @@ function invalidChallengeWindow(reason: "not_yet_valid" | "window_too_long"): ne
 export function validateChallengeTimeBounds(
   bounds: TimeBounds | null,
   now: Date = new Date(),
-  account?: string
+  account?: string,
+  options?: Omit<ChallengeTimeBoundsOptions, "now">
 ): void {
-  // No usable bounds, or an inverted window (minTime after maxTime): an
-  // envelope that never expires, or whose bounds contradict each other, is
-  // not one this server built — structural, so the generic 401.
-  const minTime = safeEpochSeconds(bounds?.minTime);
-  const maxTime = safeEpochSeconds(bounds?.maxTime);
-  if (minTime === null || maxTime === null || maxTime <= 0 || minTime > maxTime) {
+  const evaluation = inspectChallengeTimeBounds(bounds, { ...options, now });
+  if (evaluation.valid) return;
+
+  if (evaluation.reason === "invalid_bounds") {
     invalidChallenge();
   }
 
-  const currentSeconds = nowSeconds(now);
+  const details: ChallengeWindowDetails = {
+    challengeValiditySeconds: evaluation.challengeValiditySeconds,
+    clockSkewToleranceSeconds: evaluation.clockSkewToleranceSeconds,
+    serverTime: evaluation.serverTime,
+    minTime: evaluation.minTime ?? undefined,
+    maxTime: evaluation.maxTime ?? undefined,
+  };
 
-  if (maxTime + CLOCK_SKEW_TOLERANCE_SECONDS <= currentSeconds) {
-    expiredChallenge(account);
+  if (evaluation.reason === "expired") {
+    expiredChallenge(account, evaluation.challengeValiditySeconds);
   }
-  if (minTime > currentSeconds + CLOCK_SKEW_TOLERANCE_SECONDS) {
-    invalidChallengeWindow("not_yet_valid");
-  }
-  if (
-    maxTime >
-    minTime + CHALLENGE_VALIDITY_SECONDS + CLOCK_SKEW_TOLERANCE_SECONDS
-  ) {
-    invalidChallengeWindow("window_too_long");
-  }
+  invalidChallengeWindow(evaluation.reason, account, details);
 }
 
 /** Build an unsigned challenge for a client account to sign. */
@@ -365,10 +511,13 @@ export function extractHomeDomain(tx: Transaction): string | null {
   if (!authOp || authOp.type !== "manageData" || typeof authOp.name !== "string") {
     return null;
   }
-  // The name is `<homeDomain> auth` — strip the trailing ` auth` suffix.
+  // The name is `<homeDomain> auth` — strip the trailing ` auth` suffix and
+  // reject empty or whitespace-padded domain labels.
   const suffix = " auth";
   if (!authOp.name.endsWith(suffix)) return null;
-  return authOp.name.slice(0, -suffix.length);
+  const domain = authOp.name.slice(0, -suffix.length);
+  if (domain.length === 0 || domain.trim() !== domain) return null;
+  return domain;
 }
 
 /**
@@ -518,13 +667,15 @@ function firstOperationAccount(tx: Transaction): string | undefined {
  */
 export function validateChallengeHomeDomain(
   tx: Transaction,
-  expectedDomain: string = config.SEP10_HOME_DOMAIN
+  expectedDomain: string = config.SEP10_HOME_DOMAIN,
+  account?: string
 ): string {
   const homeDomain = extractHomeDomain(tx);
-  if (!homeDomain || homeDomain !== expectedDomain) {
-    homeDomainMismatch();
+  const targetAccount = account ?? firstOperationAccount(tx);
+  if (!homeDomain || !expectedDomain || homeDomain.toLowerCase() !== expectedDomain.toLowerCase()) {
+    homeDomainMismatch(targetAccount, homeDomain ?? undefined);
   }
-  return homeDomain;
+  return expectedDomain;
 }
 
 /**
@@ -568,7 +719,9 @@ function readChallenge(
   }
 
   if (!WebAuth.verifyTxSignedBy(tx, serverAccount)) {
-    if (signedByServerOnAnotherNetwork(signedXdr, serverAccount)) networkMismatch();
+    if (signedByServerOnAnotherNetwork(signedXdr, serverAccount)) {
+      networkMismatch(firstOperationAccount(tx));
+    }
     invalidChallenge();
   }
 
@@ -588,11 +741,11 @@ function readChallenge(
     bounds.maxTime > 0 &&
     bounds.maxTime + CLOCK_SKEW_TOLERANCE_SECONDS <= nowSeconds()
   ) {
-    expiredChallenge(account);
+    expiredChallenge(account, CHALLENGE_VALIDITY_SECONDS);
   }
   validateChallengeTimeBounds(bounds, undefined, account);
 
-  validateChallengeHomeDomain(tx, config.SEP10_HOME_DOMAIN);
+  validateChallengeHomeDomain(tx, config.SEP10_HOME_DOMAIN, account);
 
   try {
     return WebAuth.readChallengeTx(
@@ -817,7 +970,16 @@ export async function authenticateChallenge(signedXdr: string): Promise<Verified
     clientAccount: clientAccountId,
     expiresAt: new Date((bounds.maxTime + CLOCK_SKEW_TOLERANCE_SECONDS + 1) * 1000),
   });
-  if (outcome !== "claimed") invalidChallenge();
+  if (outcome !== "claimed") {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: clientAccountId,
+      outcome: "failure",
+      metadata: { reason: "challenge_replayed" },
+    });
+    invalidChallenge();
+  }
 
   // Best-effort audit log for successful challenge verification.
   void audit({

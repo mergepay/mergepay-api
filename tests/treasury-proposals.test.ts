@@ -53,6 +53,7 @@ const h = vi.hoisted(() => {
     auditLog: model(),
     idempotencyKey: model(),
     withdrawal: model(),
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),
@@ -641,6 +642,7 @@ describe("POST /groups/:groupId/treasury/proposals/:proposalId/sign", () => {
     ]);
     prisma.treasuryProposal.findUnique
       .mockResolvedValueOnce(pendingProposal)
+      .mockResolvedValueOnce(pendingProposal)
       .mockResolvedValueOnce(pendingProposal);
 
     const signed = new Transaction(proposalXdr, NET);
@@ -673,7 +675,7 @@ describe("POST /groups/:groupId/treasury/proposals/:proposalId/sign", () => {
           entityType: "treasury_proposal",
           entityId: "prop_1",
           metadata: expect.objectContaining({
-            reason: "txFailed",
+            reason: "UPSTREAM_ERROR",
             outcome: "failure",
           }),
         }),

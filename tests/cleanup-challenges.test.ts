@@ -53,4 +53,55 @@ describe("cleanupChallenges", () => {
     // sits after this cutoff, so the sweep cannot delete it mid-redemption.
     expect(expiryCutoff!.getTime()).toBeLessThan(now.getTime() - 20_000);
   });
+
+  it("removes expired rows while leaving active and in-grace rows untouched", async () => {
+    const now = new Date("2026-08-27T12:00:00.000Z");
+    type Row = {
+      id: string;
+      expiresAt: Date;
+      consumedAt?: Date | null;
+    };
+    const rows: Row[] = [
+      {
+        id: "expired-window",
+        expiresAt: new Date(now.getTime() - 60_000),
+      },
+      {
+        id: "within-grace",
+        expiresAt: new Date(now.getTime() - 10_000),
+      },
+      {
+        id: "active",
+        expiresAt: new Date(now.getTime() + 5 * 60_000),
+      },
+    ];
+
+    type Where = {
+      OR: Array<{
+        expiresAt?: { lt: Date };
+        consumedAt?: { lt: Date };
+      }>;
+    };
+    h.deleteMany.mockImplementation(async ({ where }: { where: Where }) => {
+      let removed = 0;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const row = rows[i];
+        const matches = where.OR.some((clause) => {
+          if (clause.expiresAt) return row.expiresAt < clause.expiresAt.lt;
+          if (clause.consumedAt) {
+            return row.consumedAt != null && row.consumedAt < clause.consumedAt.lt;
+          }
+          return false;
+        });
+        if (matches) {
+          rows.splice(i, 1);
+          removed += 1;
+        }
+      }
+      return { count: removed };
+    });
+
+    await expect(cleanupChallenges(now)).resolves.toBe(1);
+    expect(rows.map((row) => row.id).sort()).toEqual(["active", "within-grace"]);
+  });
 });

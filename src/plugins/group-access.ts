@@ -78,17 +78,21 @@ export const GROUP_AFTER_GUARD = Symbol.for("mergepay.afterGroupGuard");
 
 type MarkedGuard = preHandlerAsyncHookHandler & { [GROUP_GUARD]?: true };
 
+type AfterGuard = preHandlerAsyncHookHandler & { [GROUP_AFTER_GUARD]?: true };
+
 export function isGroupGuard(fn: unknown): boolean {
   if (typeof fn !== "function") return false;
+  const candidate = fn as Partial<MarkedGuard>;
   return (
-    (fn as any)[GROUP_GUARD] === true ||
+    candidate[GROUP_GUARD] === true ||
     fn.name === "groupRoleGuard" ||
     fn.name === "expensePayerOrAdminGuard"
   );
 }
 
 export function isAfterGroupGuard(fn: unknown): boolean {
-  return typeof fn === "function" && (fn as any)[GROUP_AFTER_GUARD] === true;
+  if (typeof fn !== "function") return false;
+  return (fn as AfterGuard)[GROUP_AFTER_GUARD] === true;
 }
 
 /**

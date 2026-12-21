@@ -134,7 +134,8 @@ export function requireExpensePayerOrAdmin(
       throw Errors.forbidden("Only the payer or an admin can modify or delete this expense");
     }
   };
-  (guard as any)[GROUP_GUARD] = true;
+  const marked: preHandlerAsyncHookHandler & { [GROUP_GUARD]?: true } = guard;
+  marked[GROUP_GUARD] = true;
   return guard;
 }
 

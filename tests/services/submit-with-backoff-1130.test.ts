@@ -61,6 +61,25 @@ describe("submitWithBackoff (#1130)", () => {
     expect(lookup).not.toHaveBeenCalled();
   });
 
+  it.each(["tx_bad_auth", "tx_too_early", "op_no_trust"])(
+    "never retries permanent Stellar result code %s and skips the hash lookup",
+    async (code) => {
+      const error = {
+        response: {
+          data: { extras: { result_codes: { transaction: code } } },
+        },
+      };
+      const submit = vi.fn().mockRejectedValue(error);
+      const lookup = vi.fn(async () => null);
+      const { delay, result } = run(submit, lookup);
+
+      await expect(result).rejects.toBe(error);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(delay).not.toHaveBeenCalled();
+    }
+  );
+
   it("gives up after the attempt budget with the last error", async () => {
     const error = httpError(503);
     const submit = vi.fn().mockRejectedValue(error);

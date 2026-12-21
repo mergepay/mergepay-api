@@ -14,6 +14,7 @@ describe("Treasury Proposal Audit Logging", () => {
       create: {
         id: userId,
         stellarPublicKey: "GBTESTPUK77777777777777777777777777777777777777777777777",
+        displayName: "Test User",
       },
     });
     await prisma.group.upsert({
@@ -21,6 +22,8 @@ describe("Treasury Proposal Audit Logging", () => {
       update: {},
       create: {
         id: groupId,
+        name: "Test Group",
+        createdByUserId: userId,
         treasuryEnabled: true,
         treasuryAccountPublicKey: "GBTESTPUK77777777777777777777777777777777777777777777777",
       },

@@ -114,7 +114,7 @@ export async function rejectTreasuryProposal(
       userId: params.userId,
       groupId: params.groupId,
       actorPublicKey: params.actorPublicKey,
-      action: AuditAction.TREASURY_PROPOSAL_REJECT,
+      action: AuditAction.TREASURY_PROPOSAL_REJECTED,
       entityType: "treasury_proposal",
       entityId: params.proposalId,
       metadata: {

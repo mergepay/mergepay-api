@@ -96,7 +96,6 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
         );
 
         await logActionTx(tx, {
-          userId: auth.id,
           groupId,
           actorPublicKey: auth.stellarPublicKey,
           action: AuditAction.TREASURY_PROPOSAL_CREATED,

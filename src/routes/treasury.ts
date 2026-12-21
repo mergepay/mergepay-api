@@ -9,7 +9,7 @@ import { requireMembership, requireAdmin } from "../services/access";
 import { requireGroupRole } from "../middleware";
 import { isValidPublicKey, stellar, memoText } from "../services/stellar";
 import { shortCode } from "../services/codes";
-import { audit, auditTx } from "../services/audit";
+import { audit, auditTx, logActionTx } from "../services/audit";
 import { AuditAction } from "../services/audit-actions";
 import { validateAsset, validateAmount } from "../services/assets";
 import { rateLimited } from "../lib/rate-limit";

@@ -6,7 +6,7 @@
  * invalid inputs before they reach the database.
  */
 import { describe, it, expect } from "vitest";
-import { sep24TransactionsQuerySchema } from "../sep24";
+import { sep24TransactionsQuerySchema, sep24DepositRequestSchema, sep24WithdrawRequestSchema } from "../sep24";
 
 describe("sep24TransactionsQuerySchema — valid inputs", () => {
   it("accepts an empty query and applies pagination defaults", () => {

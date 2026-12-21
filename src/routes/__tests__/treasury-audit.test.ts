@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import app from '../../app.js';
+import { buildApp } from '../../app.js';
 import * as auditService from '../../services/audit.js';
-import { AUDIT_ACTIONS } from '../../services/audit-actions.js';
+import { AuditAction } from '../../services/audit-actions.js';
 import http from 'http';
 
 vi.mock('../../services/audit.js', () => ({
@@ -19,7 +19,8 @@ vi.mock('../../middleware/auth.js', () => ({
 // Helper to make requests without supertest
 function makeRequest(method: string, path: string, body?: any): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
-    const server = http.createServer(app);
+    const app = buildApp();
+    const server = http.createServer(app as any);
     server.listen(0, () => {
       const address = server.address() as any;
       const port = address.port;
@@ -78,7 +79,7 @@ describe('Treasury Proposal Audit Logging', () => {
       expect.any(Object),
       expect.objectContaining({
         userId: 'user-123',
-        action: AUDIT_ACTIONS.TREASURY_PROPOSAL_SIGNED,
+        action: AuditAction.TREASURY_PROPOSAL_SIGNED,
         entityType: 'treasury_proposal',
         entityId: 'prop-999',
       })
@@ -92,7 +93,7 @@ describe('Treasury Proposal Audit Logging', () => {
       expect.any(Object),
       expect.objectContaining({
         userId: 'user-123',
-        action: AUDIT_ACTIONS.TREASURY_PROPOSAL_SUBMITTED,
+        action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
         entityType: 'treasury_proposal',
         entityId: 'prop-999',
       })

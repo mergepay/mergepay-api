@@ -498,6 +498,30 @@ describe("treasury multisig signature collection (#653)", () => {
     );
   });
 
+  it("serializes concurrent approvals and records one submission", async () => {
+    const xdr = unsignedXdr();
+    const proposalId = await newProposal(adminA, xdr);
+    const responses = await Promise.all(
+      [adminA, adminB].map((admin) => sign(proposalId, admin, signedBy(xdr, admin.keypair)))
+    );
+    expect(responses.map((res) => res.statusCode)).toEqual([200, 200]);
+    expect(h.submitCalls).toHaveLength(1);
+    const rows = await prisma.auditLog.findMany({ where: { entityId: proposalId } });
+    const signed = rows.filter((r) => r.action === "treasury.tx_proposal.signature_added");
+    expect(signed).toHaveLength(2);
+    for (const admin of [adminA, adminB]) {
+      expect(signed.find((r) => r.userId === admin.id)).toMatchObject({
+        createdAt: expect.any(Date),
+        metadata: { outcome: "success", signerPublicKey: admin.publicKey },
+      });
+    }
+    const submitted = rows.filter((r) => r.action === "treasury.tx_proposal.submitted");
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0].metadata).toMatchObject({
+      outcome: "success", previousStatus: "READY", status: "SUBMITTED",
+    });
+  });
+
   it("keeps a repeat signature idempotent at the database, not only in memory", async () => {
     const xdr = unsignedXdr();
     const proposalId = await newProposal(adminA, xdr);
@@ -676,7 +700,7 @@ describe("treasury multisig read-back and failure handling (#653)", () => {
     expect(res.statusCode).toBe(403);
   });
 
-  it("leaves the proposal pending when Horizon rejects the merged transaction", async () => {
+  it("records a single failure when Horizon rejects the merged transaction", async () => {
     const xdr = unsignedXdr();
     const proposalId = await newProposal(adminA, xdr);
     await sign(proposalId, adminA, signedBy(xdr, adminA.keypair));
@@ -686,16 +710,6 @@ describe("treasury multisig read-back and failure handling (#653)", () => {
     expect(res.statusCode).toBe(502);
     expect(res.json().error.code).toBe("UPSTREAM_ERROR");
 
-    // The behaviour is asserted as it is, not as it should be. `submitSignature`
-    // writes the `READY` and `FAILED` statuses, the failure reason and their
-    // audit rows inside the same `prisma.$transaction` whose callback then
-    // throws, so Postgres rolls that request back: admin B's signature
-    // disappears, the proposal stays `PENDING_SIGNATURES`, and nothing records
-    // that Horizon was already asked. Admin A's earlier signature survives
-    // because it committed in its own request. A mocked client hands back
-    // whatever the test told it to and cannot observe this at all. Reported on
-    // #653 rather than fixed here, because the fix belongs in the service and
-    // this issue is the test suite.
     const row = await proposalRow(proposalId);
     // #1051 re-persists the terminal failure outside the rolled-back
     // transaction: the rejection is recorded as FAILED with its reason, while
@@ -706,7 +720,22 @@ describe("treasury multisig read-back and failure handling (#653)", () => {
     expect((await signatureRows(proposalId)).map((s) => s.signerUserId)).toEqual([adminA.id]);
 
     const actions = await auditActions(proposalId);
-    expect(actions).toContain("treasury.tx_proposal.failed");
+    const failures = await prisma.auditLog.findMany({
+      where: { entityId: proposalId, action: "treasury.tx_proposal.failed" },
+    });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      userId: adminB.id,
+      createdAt: expect.any(Date),
+      metadata: {
+        actorPublicKey: adminB.publicKey,
+        outcome: "failure",
+        previousStatus: "PENDING_SIGNATURES",
+        status: "FAILED",
+        reason: "UPSTREAM_ERROR",
+      },
+    });
+    expect(JSON.stringify(failures)).not.toContain("tx_failed");
     expect(actions).not.toContain("treasury.tx_proposal.ready");
     expect(actions.filter((a) => a === "treasury.tx_proposal.signature_added")).toHaveLength(1);
   });

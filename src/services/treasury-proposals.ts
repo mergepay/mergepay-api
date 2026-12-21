@@ -46,7 +46,12 @@
 import { Keypair, Transaction } from "@stellar/stellar-sdk";
 import { Prisma } from "@prisma/client";
 import { config } from "../config";
-import { AppError, Errors } from "../errors";
+import {
+  runSignatureTransaction,
+  SubmissionFailure,
+  submitTreasuryTransaction,
+} from "./treasury-submission";
+import { Errors } from "../errors";
 import { prisma } from "../db";
 import { stellar } from "./stellar";
 import { buildTreasuryPaymentXdr } from "./treasury-stellar";
@@ -114,39 +119,6 @@ const STATUS = {
   failed: "failed",
 } as const;
 
-/**
- * Whether a failure came from the on-chain submission step rather than from
- * request validation or a proposal-state check.
- *
- * Only submission failures need the post-rollback persistence below: a
- * validation rejection changed nothing and must leave no "proposal failed"
- * trail, while a rejection from Stellar (or an indeterminate timeout) does
- * change the proposal's fate and must be recorded.
- */
-function isSubmissionRejection(error: unknown): error is AppError {
-  if (!(error instanceof AppError)) return false;
-  return (
-    error.statusCode >= 500 ||
-    error.code.startsWith("STELLAR_") ||
-    error.code === "PROVIDER_REJECTED" ||
-    error.code === "UPSTREAM_TIMEOUT" ||
-    error.code === "SERVICE_UNAVAILABLE"
-  );
-}
-
-/**
- * Record a submission failure durably (#1051).
- *
- * The failure state and its audit row are written *inside* the signature
- * transaction so that a successful commit is atomic. But the submission
- * rejection then rolls that whole transaction back — taking the `failed`
- * status and the audit row with it. Re-persisting them here, in a fresh
- * transaction after the rollback, is what makes the failure visible to
- * operators and gives the proposal a terminal state its signers can see.
- *
- * A failure to record the failure never masks the original rejection: the
- * caller still receives the mapped Stellar error.
- */
 async function persistSubmissionFailure(
   args: {
     proposalId: string;
@@ -154,59 +126,45 @@ async function persistSubmissionFailure(
     userId: string;
     actorPublicKey?: string | null;
   },
-  error: AppError
+  failure: SubmissionFailure
 ): Promise<void> {
-  try {
-    await prisma.$transaction(async (tx) => {
-      const proposal = await tx.treasuryProposal.findUnique({
-        where: { id: args.proposalId },
-      });
-      if (!proposal) return;
-
-      const signatureCount = Array.isArray(proposal.signatures)
-        ? proposal.signatures.length
-        : 0;
-      await tx.treasuryProposal.update({
-        where: { id: proposal.id },
-        data: { status: STATUS.failed, failureReason: error.message },
-      });
-      await auditMultisigActionTx(tx, {
-        userId: args.userId,
-        groupId: proposal.groupId,
-        actorPublicKey: args.actorPublicKey ?? null,
-        action: AuditAction.TREASURY_PROPOSAL_FAILED,
-        proposalId: proposal.id,
-        outcome: "failure",
-        metadata: {
-          txHash: proposal.txHash,
-          signatureCount,
-          threshold: proposal.threshold,
-          reason: error.message,
-        },
-      });
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM treasury_proposals WHERE id = ${args.proposalId} FOR UPDATE`;
+    const proposal = await tx.treasuryProposal.findUnique({
+      where: { id: args.proposalId },
     });
-  } catch {
-    // The submission rejection is the response; an audit write failure must
-    // not replace it with a different error.
-  }
-}
+    // A concurrent signer may have committed between rollback and this lock.
+    if (
+      !proposal ||
+      proposal.groupId !== args.groupId ||
+      (proposal.status !== STATUS.pending && proposal.status !== STATUS.awaitingSignatures) ||
+      proposal.updatedAt?.getTime() !== failure.version?.getTime()
+    ) return;
 
-/**
- * Run a signature submission transaction, re-persisting its terminal failure
- * after a rollback (#1051).
- */
-async function runSignatureTransaction<T>(
-  args: Parameters<typeof persistSubmissionFailure>[0],
-  work: () => Promise<T>
-): Promise<T> {
-  try {
-    return await work();
-  } catch (error) {
-    if (isSubmissionRejection(error)) {
-      await persistSubmissionFailure(args, error);
-    }
-    throw error;
-  }
+    const signatureCount = Array.isArray(proposal.signatures)
+      ? proposal.signatures.length
+      : 0;
+    await tx.treasuryProposal.update({
+      where: { id: proposal.id },
+      data: { status: STATUS.failed, failureReason: failure.rejection.message },
+    });
+    await auditMultisigActionTx(tx, {
+      userId: args.userId,
+      groupId: proposal.groupId,
+      actorPublicKey: failure.actorPublicKey,
+      action: AuditAction.TREASURY_PROPOSAL_FAILED,
+      proposalId: proposal.id,
+      outcome: "failure",
+      metadata: {
+        txHash: proposal.txHash,
+        signatureCount,
+        threshold: proposal.threshold,
+        reason: failure.rejection.code,
+        previousStatus: proposal.status,
+        status: STATUS.failed,
+      },
+    });
+  });
 }
 
 export const treasuryProposalsService = {
@@ -409,12 +367,11 @@ export const treasuryProposalsService = {
     stellarTxHash: string | null;
   }> {
     const events: MergepayEvent[] = [];
-    const result = await runSignatureTransaction(args, () =>
+    const result = await runSignatureTransaction(() =>
       prisma.$transaction(
         async (tx) => {
         // Lock the proposal row for the duration of this transaction.
-        // `findUnique` with `SELECT ... FOR UPDATE` prevents concurrent
-        // signers from reading stale data.
+        await tx.$queryRaw`SELECT id FROM treasury_proposals WHERE id = ${args.proposalId} FOR UPDATE`;
         const proposal = await tx.treasuryProposal.findUnique({
           where: { id: args.proposalId },
           select: {
@@ -427,6 +384,7 @@ export const treasuryProposalsService = {
             status: true,
             expiresAt: true,
             createdAt: true,
+            updatedAt: true,
           },
         });
         if (!proposal) throw Errors.notFound("Treasury proposal not found");
@@ -639,6 +597,9 @@ export const treasuryProposalsService = {
             proposalId: proposal.id,
             metadata: {
               signerPublicKey: pk,
+              previousSignatureCount: stored.length,
+              previousStatus: proposal.status,
+              status: meetsThreshold ? STATUS.submitted : STATUS.awaitingSignatures,
               // The transaction the signature is bound to — the same hash
               // every approval is verified against.
               txHash: proposal.txHash,
@@ -680,7 +641,8 @@ export const treasuryProposalsService = {
           // that same caller's; the last verified signature is only a
           // fallback for callers that supply no key of their own.
           args.actorPublicKey ?? verified.at(-1)?.publicKey ?? null,
-          args.userId
+          args.userId,
+          proposal.updatedAt
         );
         events.push({
           eventType: "treasury.proposal.submitted",
@@ -699,7 +661,8 @@ export const treasuryProposalsService = {
         return submitResult;
         },
         { timeout: 15_000 }
-      )
+      ),
+      (failure) => persistSubmissionFailure(args, failure)
     );
 
     // Announce only after the transaction commits: a rolled-back mutation
@@ -731,7 +694,8 @@ export const treasuryProposalsService = {
     proposalId: string,
     storedSignatures: StoredTreasurySignature[],
     actorPublicKey: string | null,
-    actorUserId: string | null
+    actorUserId: string | null,
+    originalVersion?: Date
   ): Promise<{
     status: string;
     signatureCount: number;
@@ -757,68 +721,40 @@ export const treasuryProposalsService = {
     }
     const signedXdr = baseTx.toXDR();
 
-    try {
-      const hash = await stellar.submitSigned(signedXdr);
-      await tx.treasuryProposal.update({
-        where: { id: proposal.id },
-        data: {
-          status: STATUS.confirmed,
-          stellarTxHash: hash,
-        },
-      });
-      await auditMultisigActionTx(tx, {
-        userId: actorUserId,
-        groupId: proposal.groupId,
-        actorPublicKey,
-        action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
-        proposalId: proposal.id,
-        metadata: {
-          sourceAccount: baseTx.source,
-          // The envelope hash every approval was verified against — the
-          // durable link between this row and the submitted transaction.
-          txHash: proposal.txHash,
-          signatureCount: storedSignatures.length,
-          threshold: proposal.threshold,
-          stellarTxHash: hash,
-        },
-      });
-      return {
+    const hash = await submitTreasuryTransaction(
+      signedXdr, actorPublicKey, originalVersion ?? proposal.updatedAt
+    );
+    await tx.treasuryProposal.update({
+      where: { id: proposal.id },
+      data: {
         status: STATUS.confirmed,
+        stellarTxHash: hash,
+      },
+    });
+    await auditMultisigActionTx(tx, {
+      userId: actorUserId,
+      groupId: proposal.groupId,
+      actorPublicKey,
+      action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
+      proposalId: proposal.id,
+      metadata: {
+        previousStatus: STATUS.submitted,
+        status: STATUS.confirmed,
+        sourceAccount: baseTx.source,
+        // The envelope hash every approval was verified against — the
+        // durable link between this row and the submitted transaction.
+        txHash: proposal.txHash,
         signatureCount: storedSignatures.length,
         threshold: proposal.threshold,
         stellarTxHash: hash,
-      };
-    } catch (e: any) {
-      const msg = e?.message ?? "submit failed";
-      await tx.treasuryProposal.update({
-        where: { id: proposal.id },
-        data: { status: STATUS.failed, failureReason: msg },
-      });
-      await auditMultisigActionTx(tx, {
-        userId: actorUserId,
-        groupId: proposal.groupId,
-        actorPublicKey,
-        action: AuditAction.TREASURY_PROPOSAL_FAILED,
-        proposalId: proposal.id,
-        outcome: "failure",
-        metadata: {
-          // Failed attempts are traced to the same transaction identity as
-          // successful ones, so a rejection can be tied to its envelope.
-          txHash: proposal.txHash,
-          signatureCount: storedSignatures.length,
-          threshold: proposal.threshold,
-          reason: msg,
-        },
-      });
-      // `stellar.submitSigned` already ran the centralized Stellar error
-      // mapper (#1057): a rejected envelope arrives as an `AppError` carrying
-      // the stable STELLAR_* code, ledger-appropriate status, and hint. Re-wrap
-      // only failures that the mapper could not classify — wrapping a mapped
-      // rejection in a generic upstream error would throw that information away.
-      throw e instanceof AppError
-        ? e
-        : Errors.upstream(`Stellar rejected the multisig transaction: ${msg}`);
-    }
+      },
+    });
+    return {
+      status: STATUS.confirmed,
+      signatureCount: storedSignatures.length,
+      threshold: proposal.threshold,
+      stellarTxHash: hash,
+    };
   },
 
   /** Memo-helper exposed for reuse by routes. */

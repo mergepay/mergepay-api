@@ -41,6 +41,7 @@ const h = vi.hoisted(() => {
     withdrawal: model(),
     webhook: model(),
     webhookDelivery: model(),
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),

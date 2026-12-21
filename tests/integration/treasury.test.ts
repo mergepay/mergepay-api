@@ -12,6 +12,7 @@ const h = vi.hoisted(() => {
     },
     treasurySignature: { create: vi.fn(), findMany: vi.fn() },
     auditLog: { create: vi.fn() },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (callback: (tx: any) => unknown) => callback(prisma)),
   };
   return { prisma };

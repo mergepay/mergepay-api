@@ -88,6 +88,7 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
           assetIssuer: body.assetIssuer ?? null,
           memo: body.memo ?? null,
           expiresInDays: body.expiresInDays,
+          correlationId: req.id,
         },
         threshold
       );
@@ -179,6 +180,7 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
         // The verified session's public key, recorded as the actor on the
         // submission/failure audit rows the service writes transactionally.
         actorPublicKey: auth.stellarPublicKey,
+        correlationId: req.id,
       });
 
       // The service writes signature/submission audit records inside its

@@ -53,6 +53,7 @@ export type RateLimitPolicyName =
   | "global"
   | "authChallenge"
   | "authVerify"
+  | "authRefresh"
   | "authLogout"
   | "expenseCreate"
   | "expenseMutate"
@@ -118,6 +119,19 @@ export function rateLimitPolicies(): Record<RateLimitPolicyName, RateLimitPolicy
       timeWindow: config.RATE_LIMIT_AUTH_VERIFY_WINDOW_MS,
       keyBy: "ip",
       prefix: "auth.verify",
+      hook: "onRequest",
+    },
+    // Token rotation carries the same brute-force risk as login verification
+    // and mints a fresh session, so it uses a verification-strength budget in
+    // its own bucket. Sharing `authVerify` meant routine refreshes consumed
+    // the login budget, and a refresh-token probe could lock a client out of
+    // SEP-10 verification (and vice versa). Keyed by IP for the same reason
+    // as verify: there is no trusted identity before the token is checked.
+    authRefresh: {
+      max: config.RATE_LIMIT_AUTH_REFRESH_MAX,
+      timeWindow: config.RATE_LIMIT_AUTH_REFRESH_WINDOW_MS,
+      keyBy: "ip",
+      prefix: "auth.refresh",
       hook: "onRequest",
     },
     // Session teardown (#682). Keyed by IP on `onRequest` rather than by user,

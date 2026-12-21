@@ -89,6 +89,7 @@ export default async function treasuryMultisigRoutes(app: FastifyInstance) {
           creatorPublicKey: auth.stellarPublicKey,
           xdr: body.xdr,
           description: body.description ?? null,
+          correlationId: req.id,
         });
 
       return {
@@ -148,6 +149,7 @@ export default async function treasuryMultisigRoutes(app: FastifyInstance) {
         // threshold/submission transitions names the caller who acted.
         actorPublicKey: auth.stellarPublicKey,
         signedXdr,
+        correlationId: req.id,
       });
 
       const proposal = await prisma.treasuryTxProposal.findUnique({

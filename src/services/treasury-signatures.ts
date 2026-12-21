@@ -89,6 +89,8 @@ export interface CreateTxProposalParams {
   xdr: string;
   /** Optional human-readable purpose of the proposal, stored for display. */
   description?: string | null;
+  /** Per-request correlation id recorded on the audit row. */
+  correlationId?: string | null;
 }
 
 export interface SubmitSignatureParams {
@@ -104,6 +106,8 @@ export interface SubmitSignatureParams {
    * weight — public material only (issue #924).
    */
   actorPublicKey?: string | null;
+  /** Per-request correlation id recorded on every audit row the call writes. */
+  correlationId?: string | null;
 }
 
 export interface SignatureSubmissionResult {
@@ -149,6 +153,7 @@ async function persistSubmissionFailure(
       proposalId: proposal.id,
       entityType: "treasury_tx_proposal",
       actorPublicKey: failure.actorPublicKey,
+      correlationId: args.correlationId ?? null,
       action: AuditAction.TREASURY_TX_PROPOSAL_FAILED,
       outcome: "failure",
       metadata: {
@@ -234,6 +239,7 @@ export const treasurySignaturesService = {
         proposalId: created.id,
         entityType: "treasury_tx_proposal",
         actorPublicKey: params.creatorPublicKey,
+        correlationId: params.correlationId ?? null,
         action: AuditAction.TREASURY_TX_PROPOSAL_CREATED,
         metadata: {
           sourceAccount: created.sourceAccount,
@@ -430,6 +436,7 @@ export const treasurySignaturesService = {
             proposalId: proposal.id,
             entityType: "treasury_tx_proposal",
             actorPublicKey: sig.publicKey,
+            correlationId: args.correlationId ?? null,
             action: AuditAction.TREASURY_TX_PROPOSAL_SIGNATURE_ADDED,
             metadata: {
               signerPublicKey: sig.publicKey,
@@ -464,6 +471,7 @@ export const treasurySignaturesService = {
               proposalId: proposal.id,
               entityType: "treasury_tx_proposal",
               actorPublicKey,
+              correlationId: args.correlationId ?? null,
               action: AuditAction.TREASURY_TX_PROPOSAL_PENDING_UPDATED,
               metadata: {
                 txHash: proposal.txHash,
@@ -493,6 +501,7 @@ export const treasurySignaturesService = {
           proposalId: proposal.id,
           entityType: "treasury_tx_proposal",
           actorPublicKey,
+          correlationId: args.correlationId ?? null,
           action: AuditAction.TREASURY_TX_PROPOSAL_READY,
           metadata: {
             previousStatus: proposal.status,
@@ -554,6 +563,7 @@ export const treasurySignaturesService = {
           proposalId: proposal.id,
           entityType: "treasury_tx_proposal",
           actorPublicKey,
+          correlationId: args.correlationId ?? null,
           action: AuditAction.TREASURY_TX_PROPOSAL_SUBMITTED,
           metadata: {
             previousStatus: STATUS.ready,

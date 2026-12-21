@@ -40,6 +40,7 @@ export default async function authRoutes(app: FastifyInstance) {
   // tighter verification budget.
   const challengeLimit = rateLimited("authChallenge");
   const verifyLimit = rateLimited("authVerify");
+  const refreshLimit = rateLimited("authRefresh");
 
   // Every body on this plugin is annotated with `enforce: false`: ajv is left
   // describing the payload for the OpenAPI spec but not policing it, so a
@@ -175,15 +176,17 @@ export default async function authRoutes(app: FastifyInstance) {
   /**
    * Exchange a refresh token for a new access token and a new refresh token.
    *
-   * Rate-limited like verification: this mints a session, so it deserves the
-   * same brute-force budget as the endpoint it stands in for. Every rejection
-   * — malformed, unknown, expired, revoked, or reused — returns the same 401,
-   * because distinguishing them would let a caller probe the token store.
+   * Rate-limited like verification: this mints a session, so it deserves a
+   * verification-strength brute-force budget. It has its own bucket so token
+   * rotation does not consume the SEP-10 login verification allowance. Every
+   * rejection — malformed, unknown, expired, revoked, or reused — returns the
+   * same 401, because distinguishing them would let a caller probe the token
+   * store.
    */
   app.post(
     "/auth/refresh",
     {
-      ...verifyLimit,
+      ...refreshLimit,
       schema: {
         tags: ["Auth"],
         summary: "Exchange refresh token for access token",

@@ -75,6 +75,7 @@ export default async function treasurySignatureRoutes(app: FastifyInstance) {
           creatorPublicKey: auth.stellarPublicKey,
           xdr: body.xdr,
           description: body.description ?? null,
+          correlationId: req.id,
         });
 
       // The service writes the `treasury.tx_proposal.created` audit row inside
@@ -142,6 +143,7 @@ export default async function treasurySignatureRoutes(app: FastifyInstance) {
         // threshold/submission transitions names the caller who acted.
         actorPublicKey: auth.stellarPublicKey,
         signedXdr: body.signedXdr,
+        correlationId: req.id,
       });
 
       // Signature, threshold, and submission audit rows are written by the

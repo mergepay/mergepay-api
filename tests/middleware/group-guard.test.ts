@@ -484,4 +484,77 @@ describe("group guards on real application endpoints (#549)", () => {
     expect(resMember.statusCode).not.toBe(403);
     expect(resMember.statusCode).not.toBe(401);
   });
+
+  it("enforces admin-only access on member management routes (#1105)", async () => {
+    const targetId = "user_target_1105";
+    const outsider = newUser(null);
+    const member = newUser("member");
+    const admin = newUser("admin");
+
+    const routes = [
+      {
+        method: "PATCH" as const,
+        url: `/groups/${GROUP_ID}/members/${targetId}`,
+        payload: { role: "admin" },
+      },
+      {
+        method: "DELETE" as const,
+        url: `/groups/${GROUP_ID}/members/${targetId}`,
+        payload: undefined,
+      },
+    ];
+
+    for (const route of routes) {
+      const resOutsider = await appInstance.inject({
+        method: route.method,
+        url: route.url,
+        headers: bearer(outsider),
+        ...(route.payload ? { payload: route.payload } : {}),
+      });
+      expect(resOutsider.statusCode).toBe(403);
+
+      const resMember = await appInstance.inject({
+        method: route.method,
+        url: route.url,
+        headers: bearer(member),
+        ...(route.payload ? { payload: route.payload } : {}),
+      });
+      expect(resMember.statusCode).toBe(403);
+      expect(resMember.json().error.message).toBe(
+        "Only a group admin can perform this action"
+      );
+
+      const resAdmin = await appInstance.inject({
+        method: route.method,
+        url: route.url,
+        headers: bearer(admin),
+        ...(route.payload ? { payload: route.payload } : {}),
+      });
+      // The admin guard admits the caller; the mocked target is absent, so the
+      // handler can stop at 404, but it must never be an authorization failure.
+      expect(resAdmin.statusCode).not.toBe(401);
+      expect(resAdmin.statusCode).not.toBe(403);
+    }
+  });
+
+  it("enforces membership on expense listing routes (#1105)", async () => {
+    const outsider = newUser(null);
+    const resOutsider = await appInstance.inject({
+      method: "GET",
+      url: `/groups/${GROUP_ID}/expenses`,
+      headers: bearer(outsider),
+    });
+    expect(resOutsider.statusCode).toBe(403);
+
+    for (const role of ["member", "admin"]) {
+      const user = newUser(role);
+      const res = await appInstance.inject({
+        method: "GET",
+        url: `/groups/${GROUP_ID}/expenses`,
+        headers: bearer(user),
+      });
+      expect(res.statusCode).not.toBe(401);
+      expect(res.statusCode).not.toBe(403);
+    }
+  });
 });

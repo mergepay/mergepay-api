@@ -104,6 +104,7 @@ const GROUP_ID = "grp_test";
 const EXPENSE_ID = "exp_test";
 const ADMIN_USER = "user_admin";
 const MEMBER_USER = "user_member";
+const OTHER_MEMBER_USER = "user_other_member";
 const NON_MEMBER = "user_outsider";
 const PUBLIC_KEY = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -129,6 +130,7 @@ beforeEach(async () => {
     if (groupId !== GROUP_ID) return null;
     if (userId === ADMIN_USER) return { groupId, userId, role: "admin" };
     if (userId === MEMBER_USER) return { groupId, userId, role: "member" };
+    if (userId === OTHER_MEMBER_USER) return { groupId, userId, role: "member" };
     return null; // NON_MEMBER or unknown users
   });
 
@@ -324,6 +326,24 @@ describe("Expense mutation RBAC — DELETE /expenses/:id", () => {
       method: "DELETE",
       url: `/expenses/${EXPENSE_ID}`,
       headers: { authorization: bearer(NON_MEMBER) },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(prisma.expense.delete).not.toHaveBeenCalled();
+  });
+
+  it("rejects a standard member who is not the payer with 403 before deleting", async () => {
+    prisma.expense.findUnique.mockResolvedValue({
+      id: EXPENSE_ID,
+      groupId: GROUP_ID,
+      payerUserId: MEMBER_USER,
+      shares: [],
+    });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/expenses/${EXPENSE_ID}`,
+      headers: { authorization: bearer(OTHER_MEMBER_USER) },
     });
 
     expect(res.statusCode).toBe(403);

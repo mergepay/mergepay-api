@@ -555,11 +555,15 @@ describe("POST /groups/:groupId/treasury/proposals/:id/sign — signing audit re
       entityType: "treasury_proposal",
       entityId: "prop_sign_1",
       metadata: {
+        proposalId: "prop_sign_1",
+        actorPublicKey: signerKp.publicKey(),
         signerPublicKey: signerKp.publicKey(),
         txHash,
         outcome: "success",
       },
     });
+    // Signing timestamp is captured as an ISO-8601 string in metadata (#1064).
+    expect(signedRows[0].metadata.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
 
     const submittedRows = rowsFor(AuditAction.TREASURY_PROPOSAL_SUBMITTED);
     expect(submittedRows).toHaveLength(1);

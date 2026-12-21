@@ -5,6 +5,7 @@ import {
   BASE_FEE,
   Keypair,
   MemoNone,
+  Networks,
   Operation,
   Transaction,
   TransactionBuilder,
@@ -236,6 +237,30 @@ describe("SEP-10 authentication integration", () => {
 
     expect(response.statusCode).toBe(401);
     expect(response.json().code).toBe("HOME_DOMAIN_MISMATCH");
+    expect(mocks.prisma.user.upsert).not.toHaveBeenCalled();
+  });
+
+  it("rejects a correctly signed challenge for a different Stellar network", async () => {
+    const client = Keypair.random();
+    const otherNetwork =
+      config.networkPassphrase === Networks.TESTNET
+        ? Networks.PUBLIC
+        : Networks.TESTNET;
+    const challenge = WebAuth.buildChallengeTx(
+      serverKeypair(),
+      client.publicKey(),
+      config.SEP10_HOME_DOMAIN,
+      300,
+      otherNetwork,
+      config.WEB_AUTH_DOMAIN
+    );
+    const transaction = new Transaction(challenge, otherNetwork);
+    transaction.sign(client);
+
+    const response = await verifyEnvelope(transaction.toXDR());
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json().code).toBe("NETWORK_MISMATCH");
     expect(mocks.prisma.user.upsert).not.toHaveBeenCalled();
   });
 

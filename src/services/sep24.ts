@@ -580,3 +580,45 @@ export async function initiateSep24Withdrawal(
 ): Promise<Sep24InteractiveStartResult> {
   return startSep24InteractiveFlow({ ...params, kind: "withdrawal" });
 }
+
+// ─── Interactive session completion (deposit / withdrawal) ─────────────────
+
+/** The inputs needed to exchange a signed SEP-10 envelope for an interactive URL. */
+export interface CompleteSep24InteractiveParams {
+  /** Signed SEP-10 challenge XDR obtained from the wallet. */
+  signedXdr: string;
+  kind: Sep24InteractiveKind;
+  assetCode: string;
+  /** Stellar public key of the authenticated account. */
+  account: string;
+}
+
+export interface Sep24InteractiveCompletion {
+  /** Anchor JWT obtained by exchanging the signed SEP-10 challenge. */
+  token: string;
+  /** Interactive URL and anchor transaction id returned by the anchor. */
+  interactive: { url: string; id: string };
+}
+
+/**
+ * Exchange a signed SEP-10 challenge for an anchor token and start the
+ * interactive deposit or withdrawal session (#1065).
+ *
+ * Shared by the withdrawal confirmation route and the anchor session
+ * completion route so both flows fetch stellar.toml, exchange the challenge,
+ * and call the anchor's interactive endpoint through one implementation.
+ */
+export async function completeSep24Interactive(
+  params: CompleteSep24InteractiveParams
+): Promise<Sep24InteractiveCompletion> {
+  const toml = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
+  const token = await anchorService.getToken(toml.webAuthEndpoint, params.signedXdr);
+  const interactive = await anchorService.startInteractive({
+    transferServer: toml.transferServerSep24,
+    token,
+    kind: params.kind,
+    assetCode: params.assetCode,
+    account: params.account,
+  });
+  return { token, interactive };
+}

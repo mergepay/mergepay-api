@@ -18,8 +18,10 @@ import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
 import { initiateSep24Deposit, initiateSep24Withdrawal } from "../services/sep24";
 import { serializeAnchorSession } from "../serializers";
-import { getStatusHistory } from "../services/status-history";
-import { toSep24TransactionView } from "../services/sep24-status";
+import {
+  getSep24TransactionView,
+  toSep24TransactionViews,
+} from "../services/sep24-status";
 import {
   buildPage,
   cursorFilter,
@@ -92,42 +94,6 @@ const sep24TransactionResponse: Record<string, unknown> = {
     },
   },
 };
-
-/**
- * Read one page of the caller's sessions and render each as a SEP-24
- * transaction object.
- *
- * Shared by both status-poll routes so the list cannot answer a transaction
- * differently from the single-transaction route it is meant to feed. Each row's
- * timeline is read per session, concurrently, the same way `GET /groups`
- * enriches its page — the bound that matters is the page itself (`limit` ≤ 100),
- * and `getStatusHistory` caps each timeline at 50 rows newest-first.
- */
-async function toSep24TransactionViews(sessions: readonly Sep24SessionRow[]) {
-  return Promise.all(
-    sessions.map(async (session) =>
-      toSep24TransactionView(
-        session,
-        await getStatusHistory({
-          entityType: "anchor_session",
-          entityId: session.id,
-        })
-      )
-    )
-  );
-}
-
-/** The session columns the status view reads. Structural, so Prisma rows fit. */
-interface Sep24SessionRow {
-  id: string;
-  kind: string;
-  status: string;
-  externalTransactionId: string | null;
-  interactiveUrl: string | null;
-  failureReason: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-}
 
 /** Rate-limit route option wired onto SEP-24 deposit/withdraw initiation endpoints (#1290). */
 export const sep24DepositInitiateRateLimit = rateLimited("anchorInit");
@@ -275,12 +241,7 @@ export default async function sep24Routes(app: FastifyInstance) {
       });
       if (!session) throw Errors.notFound("Transaction not found");
 
-      const history = await getStatusHistory({
-        entityType: "anchor_session",
-        entityId: session.id,
-      });
-
-      return toSep24TransactionView(session, history);
+      return getSep24TransactionView(session);
     }
   );
 

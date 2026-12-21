@@ -18,7 +18,15 @@ import {
   CHALLENGE_VALIDITY_SECONDS,
   type VerifiedChallenge,
 } from "./sep10";
-import { signToken as jwtSign, verifyToken as jwtVerify, type AuthUser, type JwtClaims, jwtClaimsSchema } from "./jwt";
+import {
+  signToken as jwtSign,
+  verifyToken as jwtVerify,
+  inspectTokenExpiry as jwtInspectTokenExpiry,
+  type AuthUser,
+  type JwtClaims,
+  type TokenExpiryStatus,
+  jwtClaimsSchema,
+} from "./jwt";
 
 export {
   serverKeypair,
@@ -31,7 +39,7 @@ export {
   assertSep10TransactionEnvelope,
   validateSep10DomainClaims,
 } from "../validations/sep10";
-export type { VerifiedChallenge, AuthUser, JwtClaims };
+export type { VerifiedChallenge, AuthUser, JwtClaims, TokenExpiryStatus };
 
 type Sep10FailureCode =
   | typeof ErrorCode.CHALLENGE_EXPIRED
@@ -157,6 +165,13 @@ export function signToken(user: AuthUser, opts?: { jwtid?: string }): string {
 /**
  * Verify an access token and return the authenticated user identity.
  */
-export function verifyToken(token: string): AuthUser {
-  return jwtVerify(token);
+export function verifyToken(token: string, now?: Date): AuthUser {
+  return jwtVerify(token, now);
+}
+
+/**
+ * Verify an access token and return expiry metadata alongside the user identity.
+ */
+export function inspectTokenExpiry(token: string, now?: Date): TokenExpiryStatus {
+  return jwtInspectTokenExpiry(token, now);
 }

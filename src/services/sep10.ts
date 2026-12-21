@@ -147,7 +147,16 @@ function invalidChallenge(): never {
  * `readChallenge`), so it reveals nothing a forger could not already know —
  * this server's network is public in its stellar.toml.
  */
-function networkMismatch(): never {
+function networkMismatch(account?: string): never {
+  if (account) {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: account,
+      outcome: "failure",
+      metadata: { reason: "network_mismatch" },
+    });
+  }
   throw Errors.challengeNetworkMismatch(
     "Authentication challenge was issued for a different Stellar network. Request a new challenge from this server and sign it for its network.",
     { networkPassphrase: config.networkPassphrase }
@@ -159,7 +168,20 @@ function networkMismatch(): never {
  * domain it no longer authenticates for — e.g. one issued before
  * SEP10_HOME_DOMAIN changed.
  */
-function homeDomainMismatch(): never {
+function homeDomainMismatch(account?: string, receivedDomain?: string): never {
+  if (account) {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: account,
+      outcome: "failure",
+      metadata: {
+        reason: "home_domain_mismatch",
+        expectedHomeDomain: config.SEP10_HOME_DOMAIN,
+        ...(receivedDomain ? { receivedHomeDomain: receivedDomain } : {}),
+      },
+    });
+  }
   throw Errors.challengeHomeDomainMismatch(
     "Authentication challenge was issued for a different home domain. Request a new challenge from this server.",
     { homeDomain: config.SEP10_HOME_DOMAIN }
@@ -257,7 +279,19 @@ function isValidAccount(account: string): boolean {
  * structural failures below — without ever revealing *which* structural
  * detail disagreed.
  */
-function invalidChallengeWindow(reason: "not_yet_valid" | "window_too_long"): never {
+function invalidChallengeWindow(
+  reason: "not_yet_valid" | "window_too_long",
+  account?: string
+): never {
+  if (account) {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: account,
+      outcome: "failure",
+      metadata: { reason },
+    });
+  }
   if (reason === "not_yet_valid") {
     throw Errors.challengeNotYetValid(
       "Authentication challenge is not valid yet. Request a new challenge and sign it promptly."
@@ -298,7 +332,7 @@ export function validateChallengeTimeBounds(
   // not one this server built — structural, so the generic 401.
   const minTime = safeEpochSeconds(bounds?.minTime);
   const maxTime = safeEpochSeconds(bounds?.maxTime);
-  if (minTime === null || maxTime === null || maxTime <= 0 || minTime > maxTime) {
+  if (minTime === null || maxTime === null || minTime <= 0 || maxTime <= 0 || minTime > maxTime) {
     invalidChallenge();
   }
 
@@ -308,13 +342,13 @@ export function validateChallengeTimeBounds(
     expiredChallenge(account);
   }
   if (minTime > currentSeconds + CLOCK_SKEW_TOLERANCE_SECONDS) {
-    invalidChallengeWindow("not_yet_valid");
+    invalidChallengeWindow("not_yet_valid", account);
   }
   if (
     maxTime >
     minTime + CHALLENGE_VALIDITY_SECONDS + CLOCK_SKEW_TOLERANCE_SECONDS
   ) {
-    invalidChallengeWindow("window_too_long");
+    invalidChallengeWindow("window_too_long", account);
   }
 }
 
@@ -365,10 +399,13 @@ export function extractHomeDomain(tx: Transaction): string | null {
   if (!authOp || authOp.type !== "manageData" || typeof authOp.name !== "string") {
     return null;
   }
-  // The name is `<homeDomain> auth` — strip the trailing ` auth` suffix.
+  // The name is `<homeDomain> auth` — strip the trailing ` auth` suffix and
+  // reject empty or whitespace-padded domain labels.
   const suffix = " auth";
   if (!authOp.name.endsWith(suffix)) return null;
-  return authOp.name.slice(0, -suffix.length);
+  const domain = authOp.name.slice(0, -suffix.length);
+  if (domain.length === 0 || domain.trim() !== domain) return null;
+  return domain;
 }
 
 /**
@@ -518,11 +555,13 @@ function firstOperationAccount(tx: Transaction): string | undefined {
  */
 export function validateChallengeHomeDomain(
   tx: Transaction,
-  expectedDomain: string = config.SEP10_HOME_DOMAIN
+  expectedDomain: string = config.SEP10_HOME_DOMAIN,
+  account?: string
 ): string {
   const homeDomain = extractHomeDomain(tx);
-  if (!homeDomain || homeDomain !== expectedDomain) {
-    homeDomainMismatch();
+  const targetAccount = account ?? firstOperationAccount(tx);
+  if (!homeDomain || !expectedDomain || homeDomain !== expectedDomain) {
+    homeDomainMismatch(targetAccount, homeDomain ?? undefined);
   }
   return homeDomain;
 }
@@ -568,7 +607,9 @@ function readChallenge(
   }
 
   if (!WebAuth.verifyTxSignedBy(tx, serverAccount)) {
-    if (signedByServerOnAnotherNetwork(signedXdr, serverAccount)) networkMismatch();
+    if (signedByServerOnAnotherNetwork(signedXdr, serverAccount)) {
+      networkMismatch(firstOperationAccount(tx));
+    }
     invalidChallenge();
   }
 
@@ -592,7 +633,7 @@ function readChallenge(
   }
   validateChallengeTimeBounds(bounds, undefined, account);
 
-  validateChallengeHomeDomain(tx, config.SEP10_HOME_DOMAIN);
+  validateChallengeHomeDomain(tx, config.SEP10_HOME_DOMAIN, account);
 
   try {
     return WebAuth.readChallengeTx(
@@ -817,7 +858,16 @@ export async function authenticateChallenge(signedXdr: string): Promise<Verified
     clientAccount: clientAccountId,
     expiresAt: new Date((bounds.maxTime + CLOCK_SKEW_TOLERANCE_SECONDS + 1) * 1000),
   });
-  if (outcome !== "claimed") invalidChallenge();
+  if (outcome !== "claimed") {
+    void audit({
+      action: AuditAction.AUTH_CHALLENGE_REJECTED,
+      entityType: "auth_challenge",
+      entityId: clientAccountId,
+      outcome: "failure",
+      metadata: { reason: "challenge_replayed" },
+    });
+    invalidChallenge();
+  }
 
   // Best-effort audit log for successful challenge verification.
   void audit({

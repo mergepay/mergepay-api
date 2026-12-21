@@ -17,8 +17,10 @@
 import { FastifyInstance } from "fastify";
 import {
   type TreasuryMultisigProposalPayload,
+  treasuryProposalGroupParamsSchema,
   treasuryProposalListQuerySchema,
   treasuryProposalRejectSchema,
+  treasuryProposalSignSchema,
   validateTreasuryMultisigProposalCreateRequest,
 } from "../validations/treasury";
 import { z } from "zod";
@@ -35,7 +37,6 @@ import { getTreasuryAccount } from "../services/treasury-stellar";
 import { isPositive } from "../services/money";
 import { serializeGroup, serializeTreasuryProposal } from "../serializers";
 import { treasuryProposalsService } from "../services/treasury-proposals";
-import { treasuryProposalExpiryDaysSchema } from "../services/treasury-proposal-expiry";
 import {
   buildPage,
   cursorFilter,
@@ -43,18 +44,6 @@ import {
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
-
-const createBodySchema = z.object({
-  destination: stellarAccountIdSchema,
-  amount: z.string().min(1),
-  assetCode: assetCodeSchema,
-  assetIssuer: assetIssuerSchema.nullable().optional(),
-  memo: mpMemoSchema.optional(),
-});
-
-const signBodySchema = z.object({
-  signedXdr: z.string().min(1),
-});
 
 export default async function treasuryProposalRoutes(app: FastifyInstance) {
   app.addHook("preHandler", app.authenticate);
@@ -71,11 +60,8 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
     },
     async (req) => {
     const auth = requireUser(req);
-    const { groupId } = z.object({ groupId: z.string() }).parse(req.params);
+    const { groupId } = treasuryProposalGroupParamsSchema.parse(req.params);
     const body = req.body as TreasuryMultisigProposalPayload;
-    const { expiresInDays } = z
-      .object({ expiresInDays: treasuryProposalExpiryDaysSchema.optional() })
-      .parse(req.body ?? {});
 
     if (!isPositive(body.amount)) {
       throw Errors.badRequest("invalid_amount", "Amount must be positive");
@@ -102,7 +88,7 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
           assetCode: body.assetCode,
           assetIssuer: body.assetIssuer ?? null,
           memo: body.memo ?? null,
-          expiresInDays,
+          expiresInDays: body.expiresInDays,
         },
         threshold
       );
@@ -176,7 +162,7 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
       // authorization based on the authenticated member and requested group,
       // without performing a second resource lookup that changes legacy error
       // behavior for proposal-state validation.
-      const body = signBodySchema.parse(req.body);
+      const body = treasuryProposalSignSchema.parse(req.body ?? {});
 
       // Load group members to constrain which signers are accepted.
       const members = await prisma.groupMember.findMany({

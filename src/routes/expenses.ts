@@ -1,5 +1,6 @@
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { config } from "../config";
 import { prisma } from "../db";
 import {
   openApiBody,
@@ -81,6 +82,7 @@ export default async function expenseRoutes(app: FastifyInstance) {
     "/groups/:id/expenses",
     {
       ...createLimit,
+      bodyLimit: config.EXPENSE_BODY_LIMIT_BYTES,
       preHandler: [
         app.idempotent({
           scope: "expense.create",
@@ -103,7 +105,7 @@ export default async function expenseRoutes(app: FastifyInstance) {
             { expense: openApiSchemaRef("Expense") },
             ["expense"]
           ),
-          ...openApiErrorResponses(400, 401, 403, 404, 409, 429),
+          ...openApiErrorResponses(400, 401, 403, 404, 409, 413, 429),
         },
       },
     },
@@ -327,6 +329,7 @@ req.log.info({ userId: auth.id, groupId, expenseId: created.id, action: "expense
     "/expenses/:id",
     {
       ...mutateLimit,
+      bodyLimit: config.EXPENSE_BODY_LIMIT_BYTES,
       preHandler: [
         requireExpensePayerOrAdmin({ param: "id", active: true }),
         validateRequest({ params: idParamSchema, body: updateExpenseSchema }),
@@ -343,7 +346,7 @@ req.log.info({ userId: auth.id, groupId, expenseId: created.id, action: "expense
             { expense: openApiSchemaRef("Expense") },
             ["expense"]
           ),
-          ...openApiErrorResponses(400, 401, 403, 404),
+          ...openApiErrorResponses(400, 401, 403, 404, 413, 429),
         },
       },
     },

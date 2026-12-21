@@ -940,6 +940,50 @@ describe("expense settlement submission rate limiting (#529)", () => {
     expect(body.requestId).toBeTruthy();
   });
 
+  it("resets the settlement execution budget at the window boundary for the same client", async () => {
+    const { max, timeWindow } = policies.settlementExecute;
+    const client = tokenFor("user_1049_window");
+    const neighbour = tokenFor("user_1049_neighbour");
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    let requestNumber = 0;
+    const submit = (headers: Record<string, string>) =>
+      app.inject({
+        method: "POST",
+        url: executeUrl,
+        remoteAddress: "192.0.2.49",
+        headers: { ...headers, "x-idempotency-key": `exec-1049-window-${++requestNumber}` },
+        payload: {
+          settlementId: "00000000-0000-0000-0000-000000000000",
+          signedXdr: "AAAA",
+        },
+      });
+
+    try {
+      for (let remaining = max - 1; remaining >= 0; remaining--) {
+        const response = await submit(client);
+        expect(response.statusCode).not.toBe(429);
+        expect(response.headers["x-ratelimit-remaining"]).toBe(String(remaining));
+      }
+
+      clock.mockReturnValue(start + timeWindow - 1);
+      expect((await submit(client)).statusCode).toBe(429);
+
+      const other = await submit(neighbour);
+      expect(other.statusCode).not.toBe(429);
+      expect(other.headers["x-ratelimit-remaining"]).toBe(String(max - 1));
+
+      clock.mockReturnValue(start + timeWindow);
+      const reset = await submit(client);
+      expect(reset.statusCode).not.toBe(429);
+      expect(reset.headers["x-ratelimit-limit"]).toBe(String(max));
+      expect(reset.headers["x-ratelimit-remaining"]).toBe(String(max - 1));
+      expect(reset.headers["x-ratelimit-reset"]).toBe(String(Math.ceil(timeWindow / 1000)));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("keys the bucket by SEP-10 identity, maintaining independent budgets per user", async () => {
     const max = policies.settlementCreate.max;
     const noisyId = "user_529_noisy";

@@ -7,6 +7,7 @@ import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
 import { requireMembership, requireAdmin } from "../services/access";
 import { groupMembership, requireGroupAdmin, requireGroupMember } from "../middleware";
+import { validateRequest } from "../middleware/validate-request";
 import { stellar } from "../services/stellar";
 import { inviteCode } from "../services/codes";
 import { auditGroupMemberActionTx, auditTx, logActionTx } from "../services/audit";
@@ -30,12 +31,16 @@ import {
   groupMemberParamsSchema,
   groupListQuerySchema,
   groupMemberListQuerySchema,
+  recalculateGroupBalanceQuerySchema,
+  recalculateGroupBalanceBodySchema,
+  type RecalculateGroupBalanceQuery,
+  type RecalculateGroupBalanceBody,
 } from "../schemas/groups";
 import {
   groupPrimaryAsset,
   loadGroupBalances,
 } from "../services/group-balances";
-import { removeGroupMember } from "../services/groups";
+import { recalculateGroupBalances, removeGroupMember } from "../services/groups";
 import { composeWhere } from "../schemas/common";
 import {
   buildPage,
@@ -316,6 +321,88 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     });
     return { balances };
   });
+
+  // -- recalculate balances (admin-only, issue #1276) -------------------------
+  app.post(
+    "/groups/:id/balance/recalculate",
+    {
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({
+          params: groupParamsSchema,
+          query: recalculateGroupBalanceQuerySchema,
+          body: recalculateGroupBalanceBodySchema.optional(),
+        }),
+      ],
+      schema: {
+        tags: ["Groups"],
+        summary: "Recalculate group expense balances",
+        description:
+          "Admin-only. Recomputes per-asset member net balances and settlement suggestions inside a transaction, verifies exact stroop zero-sum consistency, clears cached treasury balances, and writes a `group.balance_recalc` audit entry.",
+        params: openApiIdParams(),
+        querystring: openApiQuery({
+          asset: {
+            type: "string",
+            description: "Optional currency filter (`XLM` or `USDC`).",
+          },
+          includeInactiveMembers: {
+            type: "string",
+            description:
+              "When `true`, include non-active/former members with historical ledger entries.",
+          },
+        }),
+        response: {
+          ...openApiResponse(
+            {
+              groupId: { type: "string" },
+              recalculatedAt: { type: "string" },
+              asset: { type: "string" },
+              includeInactiveMembers: { type: "boolean" },
+              memberCount: { type: "number" },
+              expenseCount: { type: "number" },
+              settlementCount: { type: "number" },
+              zeroSumVerified: { type: "boolean" },
+              assetBalances: {
+                type: "array",
+                items: { type: "object", additionalProperties: true },
+              },
+            },
+            [
+              "groupId",
+              "recalculatedAt",
+              "asset",
+              "includeInactiveMembers",
+              "memberCount",
+              "expenseCount",
+              "settlementCount",
+              "zeroSumVerified",
+              "assetBalances",
+            ]
+          ),
+          ...openApiErrorResponses(400, 401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
+      const auth = requireUser(req);
+      const { id } = req.params as { id: string };
+      const query = req.query as RecalculateGroupBalanceQuery;
+      const body = (req.body ?? {}) as RecalculateGroupBalanceBody;
+
+      const result = await recalculateGroupBalances({
+        actorUserId: auth.id,
+        groupId: id,
+        asset: body.asset ?? query.asset,
+        includeInactiveMembers:
+          body.includeInactiveMembers ?? query.includeInactiveMembers,
+        reason: body.reason,
+        correlationId: req.id,
+      });
+
+      groupBalanceCache.delete(id);
+      return result;
+    }
+  );
 
   // -- detail -----------------------------------------------------------------
   app.get(
@@ -778,20 +865,47 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     const body = memberRoleSchema.parse(req.body);
     const updated = await prisma.$transaction(async (tx) => {
       await requireAdmin(id, auth.id, tx);
-      const member = await tx.groupMember.findUnique({ where: { groupId_userId: { groupId: id, userId: memberId } } });
+      const member = await tx.groupMember.findUnique({
+        where: { groupId_userId: { groupId: id, userId: memberId } },
+        include: { user: true },
+      });
       if (!member) throw Errors.notFound("Member not found in this group");
+      if (member.role === body.role) {
+        return member;
+      }
+      // Same last-admin rule as POST /groups/:id/members/role (#1122).
+      if (member.role === "admin" && body.role !== "admin") {
+        const adminCount = await tx.groupMember.count({ where: { groupId: id, role: "admin" } });
+        if (adminCount <= 1) {
+          throw Errors.conflict("last_admin", "Cannot demote the last admin of the group");
+        }
+      }
       const result = await tx.groupMember.update({
         where: { groupId_userId: { groupId: id, userId: memberId } },
         data: { role: body.role },
         include: { user: true },
       });
-      req.log.info({ userId: auth.id, groupId: id, memberId, action: "group.member.update" }, "Audit: group member updated");
-      await auditGroupMemberActionTx(tx, {
+      req.log.info(
+        {
+          userId: auth.id,
+          groupId: id,
+          memberId,
+          previousRole: member.role,
+          newRole: body.role,
+          action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        },
+        "Audit: group member role updated"
+      );
+      await logActionTx(tx, {
         correlationId: req.id,
-        userId: auth.id,
+        actorId: auth.id,
+        actorType: "user",
+        actorPublicKey: auth.stellarPublicKey,
         groupId: id,
-        memberId,
         action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        resourceType: "group_member",
+        resourceId: memberId,
+        outcome: "success",
         metadata: {
           targetUserId: memberId,
           previousRole: member.role,
@@ -806,7 +920,10 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
   app.delete(
     "/groups/:id/members/:memberId",
     {
-      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupMemberParamsSchema }),
+      ],
       schema: {
         tags: ["Groups"],
         summary: "Remove a member from a group",
@@ -916,12 +1033,16 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
         data: { role: body.role },
       });
 
-      await auditGroupMemberActionTx(tx, {
+      await logActionTx(tx, {
         correlationId: req.id,
-        userId: auth.id,
+        actorId: auth.id,
+        actorType: "user",
+        actorPublicKey: auth.stellarPublicKey,
         groupId: id,
-        memberId: body.userId,
         action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        resourceType: "group_member",
+        resourceId: body.userId,
+        outcome: "success",
         metadata: {
           targetUserId: body.userId,
           previousRole: target.role,

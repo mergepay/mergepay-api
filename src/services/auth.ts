@@ -18,7 +18,15 @@ import {
   CHALLENGE_VALIDITY_SECONDS,
   type VerifiedChallenge,
 } from "./sep10";
-import { signToken as jwtSign, verifyToken as jwtVerify, type AuthUser, type JwtClaims, jwtClaimsSchema } from "./jwt";
+import {
+  signToken as jwtSign,
+  verifyToken as jwtVerify,
+  inspectTokenExpiry as jwtInspectTokenExpiry,
+  type AuthUser,
+  type JwtClaims,
+  type TokenExpiryStatus,
+  jwtClaimsSchema,
+} from "./jwt";
 
 export {
   serverKeypair,
@@ -31,7 +39,7 @@ export {
   assertSep10TransactionEnvelope,
   validateSep10DomainClaims,
 } from "../validations/sep10";
-export type { VerifiedChallenge, AuthUser, JwtClaims };
+export type { VerifiedChallenge, AuthUser, JwtClaims, TokenExpiryStatus };
 
 type Sep10FailureCode =
   | typeof ErrorCode.CHALLENGE_EXPIRED
@@ -51,7 +59,7 @@ interface Sep10FailureRule {
 const SEP10_FAILURE_RULES: readonly Sep10FailureRule[] = [
   {
     code: ErrorCode.CHALLENGE_EXPIRED,
-    pattern: /\b(expired past|has expired|transaction expired|timebound.*expired)\b/i,
+    pattern: /\b(expired past|has expired|transaction expired|timebound.*expired|challenge expired)\b/i,
     build: () =>
       Errors.challengeExpired(
         "Authentication challenge has expired. Request a new challenge and sign it promptly.",
@@ -92,7 +100,7 @@ const SEP10_FAILURE_RULES: readonly Sep10FailureRule[] = [
   },
   {
     code: ErrorCode.INVALID_SIGNATURE,
-    pattern: /\b(signatures?|signers?|thresholds?)\b/i,
+    pattern: /\b(signatures?|signers?|thresholds?|signature verification failed)\b/i,
     build: () =>
       Errors.challengeSignatureInvalid(
         "Challenge signature verification failed. Ensure the challenge is signed by the account's signing key(s) before submitting."
@@ -157,6 +165,13 @@ export function signToken(user: AuthUser, opts?: { jwtid?: string }): string {
 /**
  * Verify an access token and return the authenticated user identity.
  */
-export function verifyToken(token: string): AuthUser {
-  return jwtVerify(token);
+export function verifyToken(token: string, now?: Date): AuthUser {
+  return jwtVerify(token, now);
+}
+
+/**
+ * Verify an access token and return expiry metadata alongside the user identity.
+ */
+export function inspectTokenExpiry(token: string, now?: Date): TokenExpiryStatus {
+  return jwtInspectTokenExpiry(token, now);
 }

@@ -70,15 +70,13 @@ export interface ReconcilableSettlement {
  * Reconciliation is read-only against Horizon: it calls
  * `stellar.getTransaction(hash)` and never `submitPayment`.
  *
- *   Transaction found & successful        → verify memo + payment details
- *                                           → `confirmed`
- *   Transaction found & failed             → `failed`     (terminal)
- *   Transaction not yet visible            → stays `pending_confirmation`,
- *                                             retryCount incremented
- *                                             → `pending`
- *                                             If retries exhausted → `failed`
- *                                             If pending-age limit elapsed → `expired`
- *   Verification failure (mismatch)        → `failed`     (terminal)
+ *   - Transaction found & successful → verify memo + payment details,
+ *     then `confirmed`
+ *   - Transaction found & failed → `failed` (terminal)
+ *   - Transaction not yet visible → stays `pending_confirmation`,
+ *     retryCount incremented, then `pending`; if retries are exhausted
+ *     → `failed`; if the pending-age limit elapsed → `expired`
+ *   - Verification failure (mismatch) → `failed` (terminal)
  *
  * Returns the observed outcome so the calling worker can aggregate batch
  * counts. Concurrency gating (a lease claim before this runs) is the

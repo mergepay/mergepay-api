@@ -28,6 +28,7 @@ export const AuditAction = {
   GROUP_LEAVE: "group.leave",
   GROUP_MEMBER_REMOVE: "group.member_remove",
   GROUP_MEMBER_ROLE_CHANGE: "group.member_role_change",
+  GROUP_BALANCE_RECALC: "group.balance_recalc",
 
   // ── Treasury ────────────────────────────────────────────────────────
   TREASURY_ENABLE: "treasury.enable",
@@ -52,6 +53,7 @@ export const AuditAction = {
   // ── Treasury tx proposals (signature collector, caller-supplied XDR) ──
   TREASURY_TX_PROPOSAL_CREATED: "treasury.tx_proposal.created",
   TREASURY_TX_PROPOSAL_SIGNATURE_ADDED: "treasury.tx_proposal.signature_added",
+  TREASURY_TX_PROPOSAL_PENDING_UPDATED: "treasury.tx_proposal.pending_updated",
   TREASURY_TX_PROPOSAL_READY: "treasury.tx_proposal.ready",
   TREASURY_TX_PROPOSAL_SUBMITTED: "treasury.tx_proposal.submitted",
   TREASURY_TX_PROPOSAL_REJECTED: "treasury.tx_proposal.rejected",

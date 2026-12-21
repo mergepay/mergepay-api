@@ -2,7 +2,6 @@ import { Errors } from "../errors";
 import { assetCodeSchema, assetIssuerSchema } from "../schemas/asset";
 import { dateRangeQueryShape, identifierQuerySchema } from "../schemas/common";
 import { paginationQuerySchema } from "../lib/pagination";
-import { mpMemoSchema } from "../lib/stellar-validation";
 import { validateRequest } from "../middleware/validate-request";
 import { treasuryProposalExpiryDaysSchema } from "../services/treasury-proposal-expiry";
 /**
@@ -26,9 +25,15 @@ import { treasuryProposalExpiryDaysSchema } from "../services/treasury-proposal-
  * bounds.
  */
 import { z } from "zod";
-import { stellarPublicKeySchema } from "../lib/stellar-validation";
+import {
+  mpMemoSchema,
+  refineStellarAsset,
+  stellarAccountIdSchema,
+  stellarPublicKeySchema,
+} from "../lib/stellar-validation";
 import { sanitizedTextField } from "../lib/sanitize-text";
 import { isValidXdr } from "../utils/stellar-xdr";
+import { canonicalAmountSchema } from "../lib/money";
 
 /** A Stellar weight/threshold: integer in [0, 255]. */
 const stellarWeightSchema = z
@@ -193,7 +198,7 @@ export type TreasurySignatureSubmitInput = z.infer<
 >;
 
 
-const DECIMAL_AMOUNT = /^\d+(\.\d+)?$/;
+const DECIMAL_AMOUNT = /^\d+(\.\d{1,7})?$/;
 
 /**
  * Strict decimal amount schema for treasury multisig proposals:
@@ -206,11 +211,11 @@ export const treasuryAmountSchema = z
   })
   .trim()
   .min(1, "Amount is required")
-  .regex(DECIMAL_AMOUNT, "Amount must be a positive decimal number")
+  .regex(DECIMAL_AMOUNT, "Amount must be a positive decimal number with at most 7 decimal places")
   .refine(
     (val) => {
       const num = Number(val);
-      return !Number.isNaN(num) && num > 0;
+      return Number.isFinite(num) && num > 0;
     },
     "Amount must be greater than zero"
   );
@@ -241,18 +246,47 @@ export const treasuryMultisigProposalPayloadSchema = z
   // server-built payment proposal; the route's Zod middleware reports an
   // unrecognized key with the standard 400 VALIDATION_ERROR envelope (#1080).
   .strict()
-  .refine(
-    (data) => {
-      if (data.assetCode !== "XLM" && data.assetCode !== "native" && !data.assetIssuer) {
-        return false;
-      }
-      return true;
-    },
-    {
-      message: "assetIssuer is required for non-native assets",
-      path: ["assetIssuer"],
+  .superRefine((data, ctx) => {
+    const isNative = data.assetCode === "XLM" || data.assetCode === "native";
+    if (!isNative && !data.assetIssuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "assetIssuer is required for non-native assets",
+        path: ["assetIssuer"],
+      });
     }
-  );
+    if (isNative && data.assetIssuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "assetIssuer must not be provided for native XLM",
+        path: ["assetIssuer"],
+      });
+    }
+    if (data.signers) {
+      const seen = new Set<string>();
+      for (let i = 0; i < data.signers.length; i++) {
+        const key = data.signers[i].publicKey;
+        if (seen.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "Duplicate signer public keys are not allowed",
+            path: ["signers", i, "publicKey"],
+          });
+        }
+        seen.add(key);
+      }
+      if (data.threshold !== undefined) {
+        const totalWeight = data.signers.reduce((sum, s) => sum + s.weight, 0);
+        if (data.threshold < 1 || data.threshold > totalWeight) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "threshold must be between 1 and total signer weight",
+            path: ["threshold"],
+          });
+        }
+      }
+    }
+  });
 
 export type TreasuryMultisigProposalPayload = z.infer<
   typeof treasuryMultisigProposalPayloadSchema
@@ -336,10 +370,20 @@ export const validateTreasuryTxProposalCreateRequest = validateRequest({
 });
 
 /**
+ * Path parameters for a group-scoped treasury proposal collection.
+ * Bounded so an oversized identifier is rejected at the door rather than
+ * reaching a database lookup.
+ */
+export const treasuryProposalGroupParamsSchema = z.object({
+  groupId: z.string().min(1, "Group ID is required").max(64),
+});
+
+/**
  * Request-validation middleware for server-built payment proposals
- * (`/groups/:groupId/treasury/proposals`) — issue #1080.
+ * (`/groups/:groupId/treasury/proposals`) — issues #1080, #1287.
  */
 export const validateTreasuryMultisigProposalCreateRequest = validateRequest({
+  params: treasuryProposalGroupParamsSchema,
   body: treasuryMultisigProposalPayloadSchema,
 });
 
@@ -369,3 +413,58 @@ export const treasuryHistoryQuerySchema = paginationQuerySchema.extend({
 });
 
 export type TreasuryHistoryQuery = z.infer<typeof treasuryHistoryQuerySchema>;
+
+// ─── Treasury proposal mutation payloads ────────────────────────────────────
+
+/** Path parameters for a single treasury proposal resource. */
+export const treasuryProposalParamsSchema = z.object({
+  groupId: z.string().min(1, "Group ID is required").max(64),
+  proposalId: z.string().min(1, "Proposal ID is required").max(64),
+});
+
+/**
+ * Payload for creating a treasury payment proposal. The destination is a
+ * checksum-validated Stellar account, the amount is a positive, precision-safe
+ * decimal within Stellar's Int64 range, and the asset pair must be a supported
+ * asset (native XLM without an issuer, or the configured stablecoin).
+ */
+export const treasuryProposalCreateSchema = z
+  .object({
+    destination: stellarAccountIdSchema,
+    // Reports the specific reason (zero, excess precision, out of range)
+    // instead of a generic "invalid amount" message.
+    amount: canonicalAmountSchema,
+    assetCode: z.string().min(1, "Asset code is required").max(12),
+    assetIssuer: z.string().nullable().optional(),
+    memo: mpMemoSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    refineStellarAsset(ctx, val.assetCode, val.assetIssuer);
+  });
+
+export type TreasuryProposalCreateInput = z.infer<
+  typeof treasuryProposalCreateSchema
+>;
+
+/**
+ * Payload for a member signing (and, once the threshold is met, submitting) a
+ * treasury proposal. The signed envelope must be a non-empty base64 XDR; the
+ * service verifies it hashes to the persisted proposal before accepting it.
+ * The upper bound keeps an oversized envelope out of the request pipeline.
+ */
+export const treasuryProposalSignSchema = z.object({
+  signedXdr: z
+    .string()
+    .min(1, "Signed XDR is required")
+    .max(100_000, "Signed XDR is too large"),
+});
+
+export type TreasuryProposalSignInput = z.infer<
+  typeof treasuryProposalSignSchema
+>;
+
+/**
+ * Final submission shares the sign payload shape: submission is the signature
+ * that reaches the threshold, so the same envelope rules apply.
+ */
+export const treasuryProposalSubmitSchema = treasuryProposalSignSchema;

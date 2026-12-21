@@ -277,6 +277,7 @@ export interface MultisigAuditParams {
     | typeof AuditAction.TREASURY_PROPOSAL_FAILED
     | typeof AuditAction.TREASURY_TX_PROPOSAL_CREATED
     | typeof AuditAction.TREASURY_TX_PROPOSAL_SIGNATURE_ADDED
+    | typeof AuditAction.TREASURY_TX_PROPOSAL_PENDING_UPDATED
     | typeof AuditAction.TREASURY_TX_PROPOSAL_READY
     | typeof AuditAction.TREASURY_TX_PROPOSAL_SUBMITTED
     | typeof AuditAction.TREASURY_TX_PROPOSAL_REJECTED
@@ -311,13 +312,13 @@ export async function auditMultisigActionTx(
   tx: Prisma.TransactionClient,
   params: MultisigAuditParams
 ): Promise<void> {
-  await auditTx(tx, {
-    userId: params.userId ?? null,
+  await logActionTx(tx, {
+    actorId: params.userId ?? null,
     groupId: params.groupId,
     actorPublicKey: params.actorPublicKey ?? null,
     action: params.action,
-    entityType: params.entityType ?? "treasury_proposal",
-    entityId: params.proposalId,
+    resourceType: params.entityType ?? "treasury_proposal",
+    resourceId: params.proposalId,
     correlationId: params.correlationId ?? null,
     outcome: params.outcome ?? "success",
     metadata: params.metadata,

@@ -466,6 +466,7 @@ interface GroupRoute {
 const GROUP_ROUTES: GroupRoute[] = [
   // src/routes/groups.ts
   { method: "GET", path: "/groups/:id/balance", role: "member" },
+  { method: "POST", path: "/groups/:id/balance/recalculate", role: "admin" },
   { method: "GET", path: "/groups/:id", role: "member" },
   { method: "PATCH", path: "/groups/:id", role: "admin" },
   { method: "POST", path: "/groups/:id/invite", role: "admin" },

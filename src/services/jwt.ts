@@ -38,6 +38,16 @@ export interface AuthUser {
   stellarPublicKey: string;
 }
 
+/** Expiry metadata derived from a verified session JWT. */
+export interface TokenExpiryStatus {
+  user: AuthUser;
+  issuedAt: Date | null;
+  expiresAt: Date;
+  remainingSeconds: number;
+  marginSeconds: number;
+  isNearExpiry: boolean;
+}
+
 /**
  * Minimum remaining lifetime (seconds) a JWT must have when presented.
  * Tokens whose `exp` claim is closer than this margin to the current clock
@@ -153,12 +163,19 @@ export function signToken(user: AuthUser, opts: { jwtid?: string } = {}): string
  * underlying jsonwebtoken error text is never echoed, because it can leak
  * which claim mismatched.
  */
-export function verifyToken(token: string): AuthUser {
+function verifyDecodedToken(token: string, now: Date = new Date()): {
+  user: AuthUser;
+  issuedAt: Date | null;
+  expiresAt: Date;
+  remainingSeconds: number;
+} {
   // Not a compact JWS, or a header/payload that is not base64url JSON: the
   // client sent something other than a session token.
   if (!isDecodableJwt(token)) {
     throw Errors.malformedToken();
   }
+
+  const nowEpochSeconds = Math.floor(now.getTime() / 1000);
 
   let decoded: JwtPayload;
   try {
@@ -167,6 +184,7 @@ export function verifyToken(token: string): AuthUser {
       issuer: config.JWT_ISSUER,
       audience: config.JWT_AUDIENCE,
       clockTolerance: JWT_CLOCK_TOLERANCE_SECONDS,
+      clockTimestamp: nowEpochSeconds,
     }) as JwtPayload;
   } catch (err) {
     if (err instanceof TokenExpiredError) {
@@ -186,19 +204,22 @@ export function verifyToken(token: string): AuthUser {
   }
 
   // jsonwebtoken checks `nbf` but not `iat`. A token claiming to be issued in
-  // the future (beyond skew) was not minted by a server with a sane clock.
-  if (
-    typeof decoded.iat === "number" &&
-    decoded.iat > Math.floor(Date.now() / 1000) + JWT_CLOCK_TOLERANCE_SECONDS
-  ) {
-    throw Errors.invalidToken();
+  // the future (beyond skew) or with an inverted lifetime (`exp <= iat`) was
+  // not minted by a server with a sane clock.
+  if (typeof decoded.iat === "number") {
+    if (
+      decoded.iat > nowEpochSeconds + JWT_CLOCK_TOLERANCE_SECONDS ||
+      decoded.exp <= decoded.iat
+    ) {
+      throw Errors.invalidToken();
+    }
   }
 
   // Reject tokens that are too close to expiry: even though the SDK's own
   // check would still accept them within this margin, a token forged or
   // replayed moments before expiry should never grant a session. Reported
   // as TOKEN_EXPIRED because the client remedy is the same: get a new one.
-  const remainingSeconds = decoded.exp - Math.floor(Date.now() / 1000);
+  const remainingSeconds = decoded.exp - nowEpochSeconds;
   if (remainingSeconds < TOKEN_EXPIRY_MARGIN_SECONDS) {
     throw Errors.tokenExpired(undefined, REAUTH_HINT);
   }
@@ -210,5 +231,33 @@ export function verifyToken(token: string): AuthUser {
     throw Errors.invalidToken();
   }
 
-  return { id: claims.data.sub, stellarPublicKey: claims.data.pk };
+  return {
+    user: { id: claims.data.sub, stellarPublicKey: claims.data.pk },
+    issuedAt: typeof decoded.iat === "number" ? new Date(decoded.iat * 1000) : null,
+    expiresAt: new Date(decoded.exp * 1000),
+    remainingSeconds,
+  };
+}
+
+export function verifyToken(token: string, now: Date = new Date()): AuthUser {
+  return verifyDecodedToken(token, now).user;
+}
+
+/**
+ * Verify a bearer token and return both the authenticated user and its
+ * expiry metadata so callers can decide whether to proactively refresh.
+ */
+export function inspectTokenExpiry(
+  token: string,
+  now: Date = new Date()
+): TokenExpiryStatus {
+  const verified = verifyDecodedToken(token, now);
+  return {
+    user: verified.user,
+    issuedAt: verified.issuedAt,
+    expiresAt: verified.expiresAt,
+    remainingSeconds: verified.remainingSeconds,
+    marginSeconds: TOKEN_EXPIRY_MARGIN_SECONDS,
+    isNearExpiry: verified.remainingSeconds < TOKEN_EXPIRY_MARGIN_SECONDS * 2,
+  };
 }

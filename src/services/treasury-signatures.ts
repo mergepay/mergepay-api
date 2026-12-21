@@ -57,7 +57,12 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { Prisma } from "@prisma/client";
 import { config } from "../config";
-import { AppError, Errors } from "../errors";
+import {
+  runSignatureTransaction,
+  SubmissionFailure,
+  submitTreasuryTransaction,
+} from "./treasury-submission";
+import { Errors } from "../errors";
 import { prisma } from "../db";
 import { stellar } from "./stellar";
 import {
@@ -66,6 +71,7 @@ import {
 } from "./treasury-stellar";
 import { auditMultisigActionTx, logActionTx } from "./audit";
 import { verifyTreasuryProposalSignature } from "./treasury-signature-verification";
+import { verifyMultisigSignatures } from "./treasury-multisig-verification";
 import { AuditAction } from "./audit-actions";
 
 export const STATUS = {
@@ -108,91 +114,54 @@ export interface SignatureSubmissionResult {
   stellarTxHash: string | null;
 }
 
-/**
- * Whether a failure came from the on-chain submission step rather than from
- * signature verification or a proposal-state check.
- */
-function isSubmissionRejection(error: unknown): error is AppError {
-  if (!(error instanceof AppError)) return false;
-  return (
-    error.statusCode >= 500 ||
-    error.code.startsWith("STELLAR_") ||
-    error.code === "PROVIDER_REJECTED" ||
-    error.code === "UPSTREAM_TIMEOUT" ||
-    error.code === "SERVICE_UNAVAILABLE"
-  );
-}
-
-/**
- * Persist the terminal failure state and its audit row after the submission
- * transaction has rolled back (#1051).
- *
- * Without this the `FAILED` status and the `tx_proposal.failed` audit record
- * are written inside the transaction that the submission rejection aborts, so
- * neither ever reaches the database. Returns quietly on any error — the
- * original mapped Stellar rejection is what the caller must see.
- */
 async function persistSubmissionFailure(
   args: SubmitSignatureParams,
-  error: AppError
+  failure: SubmissionFailure
 ): Promise<void> {
-  try {
-    await prisma.$transaction(async (db) => {
-      const proposal = await db.treasuryTxProposal.findUnique({
-        where: { id: args.proposalId },
-      });
-      if (!proposal) return;
-
-      const signatures = await db.treasurySignature.findMany({
-        where: { proposalId: proposal.id },
-        select: { weight: true },
-      });
-      const totalWeight = signatures.reduce(
-        (sum, signature) => sum + (signature.weight ?? 0),
-        0
-      );
-
-      await db.treasuryTxProposal.update({
-        where: { id: proposal.id },
-        data: { status: STATUS.failed, failureReason: error.message },
-      });
-      await auditMultisigActionTx(db, {
-        userId: args.userId,
-        groupId: proposal.groupId,
-        proposalId: proposal.id,
-        entityType: "treasury_tx_proposal",
-        actorPublicKey: args.actorPublicKey ?? null,
-        action: AuditAction.TREASURY_TX_PROPOSAL_FAILED,
-        outcome: "failure",
-        metadata: {
-          reason: error.message,
-          totalWeight,
-          requiredWeight: proposal.requiredWeight,
-          txHash: proposal.txHash,
-        },
-      });
+  await prisma.$transaction(async (db) => {
+    await db.$queryRaw`SELECT id FROM treasury_tx_proposals WHERE id = ${args.proposalId} FOR UPDATE`;
+    const proposal = await db.treasuryTxProposal.findUnique({
+      where: { id: args.proposalId },
     });
-  } catch {
-    // Never mask the submission rejection with an audit-write failure.
-  }
-}
+    // A concurrent signer may have committed between rollback and this lock.
+    if (
+      !proposal ||
+      proposal.groupId !== args.groupId ||
+      (proposal.status !== STATUS.pendingSignatures && proposal.status !== STATUS.ready) ||
+      proposal.updatedAt?.getTime() !== failure.version?.getTime()
+    ) return;
 
-/**
- * Run a signature submission transaction, re-persisting its terminal failure
- * after a rollback (#1051).
- */
-async function runSignatureTransaction<T>(
-  args: SubmitSignatureParams,
-  work: () => Promise<T>
-): Promise<T> {
-  try {
-    return await work();
-  } catch (error) {
-    if (isSubmissionRejection(error)) {
-      await persistSubmissionFailure(args, error);
-    }
-    throw error;
-  }
+    const signatures = await db.treasurySignature.findMany({
+      where: { proposalId: proposal.id },
+      select: { weight: true },
+    });
+    const totalWeight = signatures.reduce(
+      (sum, signature) => sum + (signature.weight ?? 0),
+      0
+    );
+
+    await db.treasuryTxProposal.update({
+      where: { id: proposal.id },
+      data: { status: STATUS.failed, failureReason: failure.rejection.message },
+    });
+    await auditMultisigActionTx(db, {
+      userId: args.userId,
+      groupId: proposal.groupId,
+      proposalId: proposal.id,
+      entityType: "treasury_tx_proposal",
+      actorPublicKey: failure.actorPublicKey,
+      action: AuditAction.TREASURY_TX_PROPOSAL_FAILED,
+      outcome: "failure",
+      metadata: {
+        reason: failure.rejection.code,
+        previousStatus: proposal.status,
+        status: STATUS.failed,
+        totalWeight,
+        requiredWeight: proposal.requiredWeight,
+        txHash: proposal.txHash,
+      },
+    });
+  });
 }
 
 export const treasurySignaturesService = {
@@ -273,9 +242,7 @@ export const treasurySignaturesService = {
           // signature is verified against it.
           txHash: created.txHash,
           requiredWeight: created.requiredWeight,
-          // Optional display metadata (issue #402); only recorded when the
-          // caller supplied it, so existing audit records are unchanged.
-          ...(created.description ? { description: created.description } : {}),
+          status: created.status,
         },
       });
       return created;
@@ -382,11 +349,12 @@ export const treasurySignaturesService = {
   async submitSignature(
     args: SubmitSignatureParams
   ): Promise<SignatureSubmissionResult> {
-    return runSignatureTransaction(args, () =>
+    return runSignatureTransaction(() =>
       prisma.$transaction(
         async (db) => {
         // Lock the proposal row for the duration of this transaction so two
         // concurrent signers can't both pass the threshold decision.
+        await db.$queryRaw`SELECT id FROM treasury_tx_proposals WHERE id = ${args.proposalId} FOR UPDATE`;
         const proposal = await db.treasuryTxProposal.findUnique({
           where: { id: args.proposalId },
         });
@@ -564,10 +532,34 @@ export const treasurySignaturesService = {
         const requiredWeight = account.thresholds.high;
 
         if (totalWeight < requiredWeight) {
-          await db.treasuryTxProposal.update({
-            where: { id: proposal.id },
-            data: { status: STATUS.pendingSignatures, requiredWeight },
-          });
+          const pendingChanged =
+            proposal.status !== STATUS.pendingSignatures || proposal.requiredWeight !== requiredWeight;
+          // Advance the proposal version with each new approval. A replay with
+          // unchanged weight must not mutate the proposal or add audit rows.
+          if (pendingChanged || allSignatures.length > existing.length) {
+            await db.treasuryTxProposal.update({
+              where: { id: proposal.id },
+              data: { status: STATUS.pendingSignatures, requiredWeight },
+            });
+          }
+          if (pendingChanged) {
+            await auditMultisigActionTx(db, {
+              userId: args.userId,
+              groupId: proposal.groupId,
+              proposalId: proposal.id,
+              entityType: "treasury_tx_proposal",
+              actorPublicKey,
+              action: AuditAction.TREASURY_TX_PROPOSAL_PENDING_UPDATED,
+              metadata: {
+                txHash: proposal.txHash,
+                previousStatus: proposal.status,
+                status: STATUS.pendingSignatures,
+                previousRequiredWeight: proposal.requiredWeight,
+                requiredWeight,
+                totalWeight,
+              },
+            });
+          }
           return {
             status: STATUS.pendingSignatures,
             totalWeight,
@@ -588,6 +580,8 @@ export const treasurySignaturesService = {
           actorPublicKey,
           action: AuditAction.TREASURY_TX_PROPOSAL_READY,
           metadata: {
+            previousStatus: proposal.status,
+            status: STATUS.ready,
             totalWeight,
             requiredWeight,
             // The envelope hash this threshold decision was made against.
@@ -608,65 +602,65 @@ export const treasurySignaturesService = {
         }
         const mergedXdr = base.toXDR();
 
-        try {
-          const hash = await stellar.submitSigned(mergedXdr);
-          await db.treasuryTxProposal.update({
-            where: { id: proposal.id },
-            data: { status: STATUS.submitted, stellarTxHash: hash },
-          });
-          await auditMultisigActionTx(db, {
-            userId: args.userId,
-            groupId: proposal.groupId,
-            proposalId: proposal.id,
-            entityType: "treasury_tx_proposal",
-            actorPublicKey,
-            action: AuditAction.TREASURY_TX_PROPOSAL_SUBMITTED,
-            metadata: {
-              stellarTxHash: hash,
-              totalWeight,
-              requiredWeight,
-              // On-chain hash and envelope hash together: which transaction
-              // was broadcast, and which proposal it was collected for.
-              txHash: proposal.txHash,
-            },
-          });
-          return {
+        // Re-verify the exact bytes about to be broadcast before Horizon sees
+        // them. Signatures were verified when each was first submitted, but
+        // the rows that are merged here are read back from the database: a
+        // tampered or corrupted signature row would otherwise be submitted
+        // without any cryptographic check, leaving Horizon as the only
+        // backstop. The live weights read above are reused so this costs no
+        // extra Horizon round trip, and only signatures that verify count
+        // toward the threshold.
+        const verification = await verifyMultisigSignatures({
+          xdr: mergedXdr,
+          treasuryAccountPublicKey: proposal.sourceAccount,
+          authorizedSigners: new Set(
+            allSignatures.map((signature) => signature.signerPublicKey)
+          ),
+          signerWeights: onChainWeight,
+          requiredWeight,
+        });
+        if (!verification.meetsThreshold) {
+          throw Errors.badRequest(
+            "signature_verification_failed",
+            "Merged envelope does not carry enough verified signature weight to meet the treasury threshold"
+          );
+        }
+
+        const hash = await submitTreasuryTransaction(
+          mergedXdr, actorPublicKey, proposal.updatedAt
+        );
+        await db.treasuryTxProposal.update({
+          where: { id: proposal.id },
+          data: { status: STATUS.submitted, stellarTxHash: hash },
+        });
+        await auditMultisigActionTx(db, {
+          userId: args.userId,
+          groupId: proposal.groupId,
+          proposalId: proposal.id,
+          entityType: "treasury_tx_proposal",
+          actorPublicKey,
+          action: AuditAction.TREASURY_TX_PROPOSAL_SUBMITTED,
+          metadata: {
+            previousStatus: STATUS.ready,
             status: STATUS.submitted,
+            stellarTxHash: hash,
             totalWeight,
             requiredWeight,
-            stellarTxHash: hash,
-          };
-        } catch (e: any) {
-          const reason = e instanceof Error ? e.message : String(e);
-          await db.treasuryTxProposal.update({
-            where: { id: proposal.id },
-            data: { status: STATUS.failed, failureReason: reason },
-          });
-          await auditMultisigActionTx(db, {
-            userId: args.userId,
-            groupId: proposal.groupId,
-            proposalId: proposal.id,
-            entityType: "treasury_tx_proposal",
-            actorPublicKey,
-            action: AuditAction.TREASURY_TX_PROPOSAL_FAILED,
-            outcome: "failure",
-            metadata: {
-              reason,
-              totalWeight,
-              requiredWeight,
-              txHash: proposal.txHash,
-            },
-          });
-          // Keep the centralized mapper's verdict (#1057): `submitSigned`
-          // rejects with an `AppError` naming the Stellar result code and the
-          // action to take. Only an unclassified failure is wrapped here.
-          throw e instanceof AppError
-            ? e
-            : Errors.upstream(`Stellar rejected the multisig transaction: ${reason}`);
-        }
+            // On-chain hash and envelope hash together: which transaction
+            // was broadcast, and which proposal it was collected for.
+            txHash: proposal.txHash,
+          },
+        });
+        return {
+          status: STATUS.submitted,
+          totalWeight,
+          requiredWeight,
+          stellarTxHash: hash,
+        };
         },
         { timeout: 15_000 }
-      )
+      ),
+      (failure) => persistSubmissionFailure(args, failure)
     );
   },
 };

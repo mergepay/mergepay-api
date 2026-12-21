@@ -15,6 +15,10 @@ export const EXPIRED_STATUS = EXPIRED_TREASURY_PROPOSAL_STATUS;
 
 export interface ExpireStaleProposalsResult {
   expired: number;
+  failed: number;
+  skipped: number;
+  scanned: number;
+  failedIds: string[];
   olderThan: Date;
 }
 
@@ -29,11 +33,13 @@ export async function expireStaleProposals(params: {
   now?: Date;
   ageDays?: number;
   batchSize?: number;
+  onError?: (proposalId: string, err: unknown) => void;
 } = {}): Promise<ExpireStaleProposalsResult> {
   const {
     now = new Date(),
     ageDays = config.TREASURY_PROPOSAL_EXPIRY_DAYS,
     batchSize = config.WORKER_BATCH_SIZE,
+    onError,
   } = params;
 
   const olderThan = proposalExpiryCutoff(now, ageDays);
@@ -59,14 +65,34 @@ export async function expireStaleProposals(params: {
   });
 
   let expired = 0;
+  let skipped = 0;
+  let failed = 0;
+  const failedIds: string[] = [];
 
   for (const proposal of stale) {
-    if (!isProposalExpired(proposal, now)) continue;
-    const changed = await expireOne(proposal, now);
-    if (changed) expired += 1;
+    if (!isProposalExpired(proposal, now, ageDays)) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      const changed = await expireOne(proposal, now, ageDays);
+      if (changed) expired += 1;
+      else skipped += 1;
+    } catch (err) {
+      failed += 1;
+      failedIds.push(proposal.id);
+      onError?.(proposal.id, err);
+    }
   }
 
-  return { expired, olderThan };
+  return {
+    expired,
+    failed,
+    skipped,
+    scanned: stale.length,
+    failedIds,
+    olderThan,
+  };
 }
 
 async function expireOne(
@@ -78,8 +104,12 @@ async function expireOne(
     expiresAt: Date | null;
     createdAt: Date;
   },
-  now: Date
+  now: Date,
+  ageDays: number
 ): Promise<boolean> {
+  const effectiveExpiry =
+    effectiveProposalExpiry(proposal, ageDays) ?? proposalExpiryDate(ageDays, now);
+
   return prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     const { count } = await tx.treasuryProposal.updateMany({
       where: {
@@ -88,7 +118,7 @@ async function expireOne(
       },
       data: {
         status: EXPIRED_STATUS,
-        expiresAt: effectiveProposalExpiry(proposal) ?? proposalExpiryDate(undefined, now),
+        expiresAt: effectiveExpiry,
         failureReason: "Proposal expired before reaching its signature threshold",
       },
     });
@@ -107,6 +137,8 @@ async function expireOne(
         from: proposal.status,
         to: EXPIRED_STATUS,
         ageMs: now.getTime() - proposal.createdAt.getTime(),
+        ageDays,
+        effectiveExpiresAt: effectiveExpiry.toISOString(),
         source: "worker",
       },
     });

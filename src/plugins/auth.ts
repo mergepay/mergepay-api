@@ -13,9 +13,9 @@ import { assertSep10TransactionEnvelope } from "../validations/sep10";
  * plugin stays the single import point the routes and tests have always used, while
  * the crypto itself remains unit-testable without building a Fastify instance.
  */
-export { signToken, verifyToken } from "../services/jwt";
+export { signToken, verifyToken, inspectTokenExpiry } from "../services/jwt";
 export { authenticateChallenge, buildChallenge, verifyChallenge, classifySep10Error } from "../services/auth";
-export type { AuthUser } from "../services/jwt";
+export type { AuthUser, TokenExpiryStatus } from "../services/jwt";
 export type { VerifiedChallenge } from "../services/auth";
 
 declare module "fastify" {
@@ -159,14 +159,14 @@ async function authenticateSep10(req: FastifyRequest, _reply: FastifyReply) {
     const classified = classifySep10Error(err);
     req.log.warn(
       {
-        authFailure: "sep10_challenge_invalid",
+        authFailure: classified.code.toLowerCase(),
         errorCode: classified.code,
         errorMessage: classified.message,
         ip: req.ip,
         path: req.url,
         method: req.method,
       },
-      "SEP-10 authentication failed: invalid challenge transaction"
+      `SEP-10 authentication failed: ${classified.message}`
     );
     throw classified;
   }

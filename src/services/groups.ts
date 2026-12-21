@@ -2,6 +2,8 @@ import { Errors } from "../errors";
 import {
   createGroupSchema,
   updateGroupSchema,
+  groupParamsSchema,
+  groupMemberParamsSchema,
   GROUP_CURRENCIES,
   groupCurrencySchema,
   type CreateGroupInput,
@@ -14,8 +16,17 @@ import {
   requireActiveAdmin,
   type MembershipContext,
 } from "./access";
-import { audit, auditGroupMemberActionTx } from "./audit";
+import { audit, auditGroupMemberActionTx, logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
+import {
+  computeNetBalancesByAsset,
+  suggestSettlements,
+  type AssetBalanceShareRow,
+  type AssetBalanceSettlementRow,
+  type AssetNetBalances,
+  type Suggestion,
+} from "./settlement";
+import { toStroops } from "./money";
 import { prisma } from "../db";
 
 /**
@@ -95,9 +106,11 @@ export {
 
 export interface ModifyGroupMemberRoleOptions {
   actorUserId: string;
+  actorPublicKey?: string | null;
   groupId: string;
   targetUserId: string;
   newRole: "admin" | "member";
+  correlationId?: string | null;
   tx?: any;
 }
 
@@ -118,7 +131,7 @@ export interface ModifyGroupMemberRoleResult {
 export async function modifyGroupMemberRole(
   options: ModifyGroupMemberRoleOptions
 ): Promise<ModifyGroupMemberRoleResult> {
-  const { actorUserId, groupId, targetUserId, newRole } = options;
+  const { actorUserId, actorPublicKey, groupId, targetUserId, newRole, correlationId } = options;
 
   const runWithTx = async (tx: any) => {
     await requireAdmin(groupId, actorUserId, tx);
@@ -154,11 +167,16 @@ export async function modifyGroupMemberRole(
       data: { role: newRole },
     });
 
-    await auditGroupMemberActionTx(tx, {
-      userId: actorUserId,
+    await logActionTx(tx, {
+      correlationId: correlationId ?? null,
+      actorId: actorUserId,
+      actorType: "user",
+      actorPublicKey: actorPublicKey ?? null,
       groupId,
-      memberId: targetUserId,
       action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+      resourceType: "group_member",
+      resourceId: targetUserId,
+      outcome: "success",
       metadata: {
         targetUserId,
         previousRole: target.role,
@@ -204,7 +222,11 @@ export interface RemoveGroupMemberResult {
 export async function removeGroupMember(
   options: RemoveGroupMemberOptions
 ): Promise<RemoveGroupMemberResult> {
-  const { actorUserId, groupId, targetUserId, correlationId } = options;
+  const { actorUserId, correlationId } = options;
+  const { id: groupId, memberId: targetUserId } = groupMemberParamsSchema.parse({
+    id: options.groupId,
+    memberId: options.targetUserId,
+  });
 
   if (targetUserId === actorUserId) {
     throw Errors.badRequest(
@@ -214,7 +236,7 @@ export async function removeGroupMember(
   }
 
   const runWithTx = async (tx: any) => {
-    await requireAdmin(groupId, actorUserId, tx);
+    await requireActiveAdmin(groupId, actorUserId, tx);
 
     const target = await tx.groupMember.findUnique({
       where: { groupId_userId: { groupId, userId: targetUserId } },
@@ -255,6 +277,183 @@ export async function removeGroupMember(
       userId: targetUserId,
       groupId,
       removedRole: target.role,
+    };
+  };
+
+  if (options.tx) {
+    return runWithTx(options.tx);
+  }
+  return prisma.$transaction((tx: any) => runWithTx(tx));
+}
+
+export interface RecalculateGroupBalancesOptions {
+  actorUserId: string;
+  groupId: string;
+  asset?: GroupCurrency;
+  includeInactiveMembers?: boolean;
+  reason?: string;
+  correlationId?: string | null;
+  tx?: any;
+}
+
+export interface RecalculatedAssetBalance extends AssetNetBalances {
+  suggestions: Suggestion[];
+  zeroSumVerified: boolean;
+  discrepancyStroops: string;
+}
+
+export interface RecalculateGroupBalancesResult {
+  groupId: string;
+  recalculatedAt: string;
+  asset: GroupCurrency | "ALL";
+  includeInactiveMembers: boolean;
+  memberCount: number;
+  expenseCount: number;
+  settlementCount: number;
+  zeroSumVerified: boolean;
+  assetBalances: RecalculatedAssetBalance[];
+}
+
+/**
+ * Recalculates group expense balances and settlement suggestions inside a
+ * single Prisma transaction, enforcing active-admin authorization, verifying
+ * exact BigInt stroop zero-sum consistency per asset, handling empty groups
+ * and inactive/former members, and writing a transactional `group.balance_recalc`
+ * audit log via `logActionTx` (issue #1276).
+ */
+export async function recalculateGroupBalances(
+  options: RecalculateGroupBalancesOptions
+): Promise<RecalculateGroupBalancesResult> {
+  const { id: groupId } = groupParamsSchema.parse({ id: options.groupId });
+  const {
+    actorUserId,
+    asset,
+    includeInactiveMembers = false,
+    reason,
+    correlationId,
+  } = options;
+
+  const runWithTx = async (tx: any): Promise<RecalculateGroupBalancesResult> => {
+    await requireActiveAdmin(groupId, actorUserId, tx);
+
+    const [members, expenses, settlements] = await Promise.all([
+      tx.groupMember.findMany({
+        where: { groupId },
+        select: { userId: true },
+      }),
+      tx.expense.findMany({
+        where: {
+          groupId,
+          ...(asset ? { assetCode: asset } : {}),
+        },
+        include: { shares: true },
+      }),
+      tx.settlement.findMany({
+        where: {
+          groupId,
+          ...(asset ? { assetCode: asset } : {}),
+        },
+      }),
+    ]);
+
+    const activeMemberIds = new Set<string>(
+      (members as Array<{ userId: string }>).map((m) => m.userId)
+    );
+
+    const shares: AssetBalanceShareRow[] = [];
+    for (const e of expenses as Array<{
+      payerUserId: string;
+      assetCode: string;
+      assetIssuer?: string | null;
+      shares: Array<{ userId: string; shareAmount: { toString(): string }; status: string }>;
+    }>) {
+      for (const s of e.shares) {
+        shares.push({
+          payerUserId: e.payerUserId,
+          userId: s.userId,
+          shareAmount: s.shareAmount.toString(),
+          settled: s.status === "settled",
+          assetCode: e.assetCode,
+          assetIssuer: e.assetIssuer ?? null,
+        });
+      }
+    }
+
+    const settlementRows: AssetBalanceSettlementRow[] = (
+      settlements as Array<{
+        fromUserId: string;
+        toUserId: string;
+        amount: { toString(): string };
+        status: string;
+        assetCode: string;
+        assetIssuer?: string | null;
+      }>
+    ).map((s) => ({
+      fromUserId: s.fromUserId,
+      toUserId: s.toUserId,
+      amount: s.amount.toString(),
+      confirmed: s.status === "confirmed",
+      assetCode: s.assetCode,
+      assetIssuer: s.assetIssuer ?? null,
+    }));
+
+    const computedByAsset = computeNetBalancesByAsset(shares, settlementRows);
+    const assetBalances: RecalculatedAssetBalance[] = computedByAsset.map(
+      (entry) => {
+        // Verify exact BigInt stroop zero-sum consistency across the full
+        // ledger before optionally filtering inactive members from the view.
+        let sumStroops = 0n;
+        for (const b of entry.balances) {
+          sumStroops += toStroops(b.net);
+        }
+        const zeroSumVerified = sumStroops === 0n;
+        const visibleBalances = includeInactiveMembers
+          ? entry.balances
+          : entry.balances.filter((b) => activeMemberIds.has(b.userId));
+
+        return {
+          assetCode: entry.assetCode,
+          assetIssuer: entry.assetIssuer,
+          balances: visibleBalances,
+          suggestions: suggestSettlements(visibleBalances),
+          zeroSumVerified,
+          discrepancyStroops: sumStroops.toString(),
+        };
+      }
+    );
+
+    const zeroSumVerified = assetBalances.every((a) => a.zeroSumVerified);
+    const recalculatedAt = new Date().toISOString();
+
+    await logActionTx(tx, {
+      correlationId: correlationId ?? null,
+      actorId: actorUserId,
+      groupId,
+      action: AuditAction.GROUP_BALANCE_RECALC,
+      resourceType: "group",
+      resourceId: groupId,
+      metadata: {
+        asset: asset ?? "ALL",
+        includeInactiveMembers,
+        memberCount: activeMemberIds.size,
+        expenseCount: expenses.length,
+        settlementCount: settlements.length,
+        assetCount: assetBalances.length,
+        zeroSumVerified,
+        ...(reason ? { reason } : {}),
+      },
+    });
+
+    return {
+      groupId,
+      recalculatedAt,
+      asset: asset ?? "ALL",
+      includeInactiveMembers,
+      memberCount: activeMemberIds.size,
+      expenseCount: expenses.length,
+      settlementCount: settlements.length,
+      zeroSumVerified,
+      assetBalances,
     };
   };
 

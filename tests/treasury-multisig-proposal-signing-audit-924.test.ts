@@ -10,13 +10,13 @@
  * issue asks for, end to end through `app.inject`, for both multisig flows:
  *
  *   1. Signature collector (caller-supplied envelope)
- *        POST /api/treasury/proposals                      → tx_proposal.created
- *        POST /api/treasury/proposals/:id/signatures       → signature_added,
- *                                                             ready, submitted
+ *        POST /api/treasury/proposals → tx_proposal.created
+ *        POST /api/treasury/proposals/:id/signatures
+ *          → signature_added, ready, submitted
  *   2. Server-built payment proposal
- *        POST /groups/:groupId/treasury/proposals          → proposal.created
- *        POST /groups/:groupId/treasury/proposals/:id/sign → proposal.signed,
- *                                                             proposal.submitted
+ *        POST /groups/:groupId/treasury/proposals → proposal.created
+ *        POST /groups/:groupId/treasury/proposals/:id/sign
+ *          → proposal.signed, proposal.submitted
  *
  * Assertions per successful request:
  *   - exactly one row per transition (written inside the mutation's
@@ -76,6 +76,7 @@ const h = vi.hoisted(() => {
     anchorSession: model(),
     auditLog: model(),
     idempotencyKey: model(),
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),
@@ -349,7 +350,21 @@ describe("POST /api/treasury/proposals/:id/signatures — signing audit records 
       { userId: signer.id, user: { stellarPublicKey: signerKp.publicKey() } },
     ]);
     // Existing signatures, then the merged view the threshold is decided on.
-    const signatureReads: any[] = [[], [{ weight: 1 }]];
+    // The stored row carries the envelope signature the merge step re-applies
+    // and the pre-broadcast verification re-checks.
+    const signatureReads: any[] = [
+      [],
+      [
+        {
+          id: "sig_1",
+          proposalId: "ttp_sign_1",
+          signerUserId: signer.id,
+          signerPublicKey: signerKp.publicKey(),
+          signature: signerKp.sign(signed.hash()).toString("base64"),
+          weight: 1,
+        },
+      ],
+    ];
     prisma.treasurySignature.findMany.mockImplementation(async () =>
       signatureReads.shift() ?? []
     );

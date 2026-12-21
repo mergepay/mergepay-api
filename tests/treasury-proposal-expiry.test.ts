@@ -12,6 +12,7 @@ const h = vi.hoisted(() => {
     treasuryApproval: { findMany: vi.fn(async () => []) },
     groupMember: { findMany: vi.fn(async () => []) },
     auditLog: { create: vi.fn(async () => ({})) },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (fn: any) => fn(prisma)),
   };
   return { prisma };

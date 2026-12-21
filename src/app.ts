@@ -385,6 +385,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     "/api/sep24/callback",
   ]);
 
+  // Group expense write routes carry a tighter JSON payload ceiling than the
+  // 1 MB global default (issue #1293) so oversized spam bodies are rejected
+  // with 413 before reaching Zod parsing or Prisma.
+  const EXPENSE_BODY_LIMITED_ROUTES = new Set([
+    "/groups/:id/expenses",
+    "/expenses/:id",
+  ]);
+
   app.addHook("onRoute", (routeOptions) => {
     // Registered routes carry the /api/v1 prefix; the tables above are written
     // against route-relative paths.
@@ -392,6 +400,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
     if (url === "/uploads/receipt") {
       routeOptions.bodyLimit = config.MULTIPART_FILE_SIZE_BYTES + 64 * 1024;
+    } else if (EXPENSE_BODY_LIMITED_ROUTES.has(url)) {
+      routeOptions.bodyLimit = config.EXPENSE_BODY_LIMIT_BYTES;
     } else if (BODY_LIMITED_ROUTES.has(url)) {
       routeOptions.bodyLimit = config.AUTH_BODY_LIMIT_BYTES;
     }

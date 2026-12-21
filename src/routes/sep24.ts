@@ -36,17 +36,18 @@ import {
   verifyAnchorToken,
 } from "../services/sep24-anchor-token";
 import {
+  parseSep24TransactionHistoryQuery,
   sep24CallbackQuerySchema,
   sep24DepositRequestSchema,
   sep24InitQuerySchema,
   sep24NoParamsSchema,
   sep24TransactionQuerySchema,
-  sep24TransactionsQuerySchema,
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
   sep24DepositAssetGuard,
   sep24DepositValidationMiddleware,
+  sep24TransactionHistoryValidationMiddleware,
   sep24WithdrawAssetGuard,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
@@ -300,14 +301,14 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.get(
     "/sep24/transactions",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24TransactionHistoryValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "List SEP-24 transactions for status polling",
         description:
           "Returns the caller's SEP-24 transaction objects, newest first. " +
-          "Accepts the shared pagination parameters — `limit` (1-100, default 50), `cursor`, `order` (asc|desc) — plus SEP-24's `kind` (deposit|withdrawal), `asset_code`, `lang`, and the additive `status`, `startDate`, `endDate` filters. Keyset-paginated.",
+          "Accepts the shared pagination parameters — `limit` (1-100, default 50), `cursor`, `order` (asc|desc) — plus SEP-24's `kind` (deposit|withdrawal), `asset_code`, `account`, `lang`, and the additive `status`, `startDate`, `endDate` filters. Keyset-paginated.",
         // No `querystring` schema, unlike this file's other routes: ajv runs
         // with coercion off (src/app.ts), so a documented `limit` of
         // `type: "integer"` would judge the string `"2"` a query string
@@ -350,10 +351,18 @@ export default async function sep24Routes(app: FastifyInstance) {
         order,
         kind,
         asset_code,
+        account,
         status,
         startDate,
         endDate,
-      } = sep24TransactionsQuerySchema.parse(req.query ?? {});
+      } = parseSep24TransactionHistoryQuery(req.query);
+
+      if (account && account !== auth.stellarPublicKey) {
+        throw Errors.forbidden(
+          "Cannot query SEP-24 transaction history for another Stellar account"
+        );
+      }
+
       const position = requireCursor(cursor);
 
       // The `kind` filter is the view's normalisation written as a query, not

@@ -35,6 +35,8 @@ export {
   sep24SessionParamsSchema,
   sep24SessionQuerySchema,
   sep24StellarTransactionHashSchema,
+  parseSep24TransactionHistoryQuery,
+  sep24TransactionHistoryQuerySchema,
   sep24TransactionQuerySchema,
   sep24TransactionsQuerySchema,
   sep24WithdrawalParamsSchema,
@@ -48,6 +50,7 @@ export {
   type Sep24DepositRequest,
   type Sep24SessionParams,
   type Sep24SessionQuery,
+  type Sep24TransactionHistoryQuery,
   type Sep24TransactionQuery,
   type Sep24TransactionsQuery,
   type Sep24WithdrawalParams,
@@ -67,7 +70,9 @@ import {
   sep24LangSchema,
   sep24MemoSchema,
   sep24MemoTypeSchema,
+  sep24NoParamsSchema,
   sep24StellarTransactionHashSchema,
+  sep24TransactionHistoryQuerySchema,
 } from "../validations/sep24";
 
 /**
@@ -97,6 +102,19 @@ export const validateSep24Deposit = validateRequest({
 export const validateSep24Withdraw = validateRequest({
   query: sep24InitQuerySchema,
   body: sep24WithdrawRequestSchema,
+});
+
+/**
+ * Request validation middleware for SEP-24 transaction history queries
+ * (`GET /api/sep24/transactions`) (#1286).
+ *
+ * Validates path params and query parameters (`asset_code`, `account`,
+ * `limit`, `cursor`, `kind`, `order`, `status`, `lang`, `startDate`, `endDate`)
+ * with Zod before the route handler touches the database.
+ */
+export const sep24TransactionHistoryValidationMiddleware = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24TransactionHistoryQuerySchema,
 });
 
 /**

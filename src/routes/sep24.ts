@@ -21,7 +21,7 @@ import { serializeAnchorSession } from "../serializers";
 import {
   getSep24TransactionView,
   toSep24TransactionViews,
-} from "../services/sep24-status";
+} from "../services/sep24-status-lookup";
 import {
   buildPage,
   cursorFilter,

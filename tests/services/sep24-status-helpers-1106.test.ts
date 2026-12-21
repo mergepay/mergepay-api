@@ -19,8 +19,8 @@ vi.mock("../../src/services/status-history", () => ({
 import {
   getSep24TransactionView,
   toSep24TransactionViews,
-  type Sep24StatusSession,
-} from "../../src/services/sep24-status";
+} from "../../src/services/sep24-status-lookup";
+import type { Sep24StatusSession } from "../../src/services/sep24-status";
 
 function session(overrides: Partial<Sep24StatusSession> = {}): Sep24StatusSession {
   return {

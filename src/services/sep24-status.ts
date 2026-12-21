@@ -12,11 +12,10 @@
  *
  * This module is the single place that turns a session plus its history rows
  * into a SEP-24 transaction object, and that decides what an anchor's free-text
- * `message` may contribute to it. The formatting rules are pure — no database,
- * no Horizon — so they can be asserted directly. The status lookup helpers at
- * the bottom read only the stored session history (never the anchor), keeping
- * all SEP-24 status checking in one mockable service for both the poll routes
- * and the anchor-session routes.
+ * `message` may contribute to it. It is pure — no database, no Horizon — so the
+ * formatting rules can be asserted directly, and both the SEP-24 status route
+ * and the anchor-session routes render through it. The database-backed status
+ * lookup helpers live in `sep24-status-lookup.ts`.
  *
  * Field names follow the spec's `GET /transaction` response exactly: the three
  * required fields (`id`, `kind`, `status`) plus the optional ones Mergepay can
@@ -33,7 +32,6 @@ import type {
 } from "../types/contract";
 import { safeFailureMessage } from "./job-retry";
 import { isTerminalSep24Status, type Sep24TransactionKind } from "./sep24-types";
-import { getStatusHistory } from "./status-history";
 
 /**
  * The anchor's own words for a status, ready to record on the `status_history`
@@ -166,31 +164,4 @@ export function toSep24TransactionView(
   if (message) view.message = message;
 
   return view;
-}
-
-/**
- * Load the stored status history for one session and render its SEP-24
- * transaction object. A status poll reads the database only; the worker owns
- * refreshing the session from the anchor, so polling cannot amplify requests
- * against an anchor.
- */
-export async function getSep24TransactionView(
-  session: Sep24StatusSession
-): Promise<Sep24TransactionView> {
-  const history = await getStatusHistory({
-    entityType: "anchor_session",
-    entityId: session.id,
-  });
-  return toSep24TransactionView(session, history);
-}
-
-/**
- * Render a page of sessions as SEP-24 transaction objects, reading each
- * session's timeline concurrently. Shared by the list poll so it can never
- * answer a transaction differently from the single-transaction poll.
- */
-export async function toSep24TransactionViews(
-  sessions: readonly Sep24StatusSession[]
-): Promise<Sep24TransactionView[]> {
-  return Promise.all(sessions.map((session) => getSep24TransactionView(session)));
 }

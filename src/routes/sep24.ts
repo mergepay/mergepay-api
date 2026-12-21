@@ -179,7 +179,7 @@ export default async function sep24Routes(app: FastifyInstance) {
       sep24InitQuerySchema.parse(req.query ?? {});
 
       const { session, challenge } = await initiateSep24Deposit({
-        body: req.body,
+        body: sep24DepositRequestSchema.parse(req.body),
         actor: auth,
         correlationId: req.id,
       });
@@ -219,7 +219,7 @@ export default async function sep24Routes(app: FastifyInstance) {
       sep24InitQuerySchema.parse(req.query ?? {});
 
       const { session, challenge } = await initiateSep24Withdrawal({
-        body: req.body,
+        body: sep24WithdrawRequestSchema.parse(req.body),
         actor: auth,
         correlationId: req.id,
       });

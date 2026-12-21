@@ -99,24 +99,6 @@ export const validateSep24Withdraw = validateRequest({
   body: sep24WithdrawRequestSchema,
 });
 
-export const sep24DepositParamsSchema = z
-  .object({
-    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
-    asset_issuer: sep24AccountSchema.nullable().optional(),
-    amount: sep24AmountSchema.optional(),
-    account: sep24AccountSchema.optional(),
-  })
-  .strict();
-
-export const sep24WithdrawParamsSchema = z
-  .object({
-    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
-    asset_issuer: sep24AccountSchema.nullable().optional(),
-    amount: sep24AmountSchema,
-    account: sep24AccountSchema.optional(),
-  })
-  .strict();
-
 /**
  * Strict Zod schema for SEP-24 deposit asset & account parameters (#1291).
  *
@@ -174,12 +156,12 @@ export type Sep24WithdrawAssetParams = z.infer<typeof sep24WithdrawAssetParamsSc
  */
 export const sep24DepositAssetGuard = validateRequest({
   query: sep24InitQuerySchema,
-  body: sep24DepositParamsSchema,
+  body: sep24DepositAssetParamsSchema,
 });
 
 export const sep24WithdrawAssetGuard = validateRequest({
   query: sep24InitQuerySchema,
-  body: sep24WithdrawParamsSchema,
+  body: sep24WithdrawAssetParamsSchema,
 });
 
 export const validateSep24DepositMiddleware = validateSep24Deposit;

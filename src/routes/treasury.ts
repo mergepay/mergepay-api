@@ -9,7 +9,7 @@ import { requireMembership, requireAdmin } from "../services/access";
 import { requireGroupRole } from "../middleware";
 import { isValidPublicKey, stellar, memoText } from "../services/stellar";
 import { shortCode } from "../services/codes";
-import { audit, auditTx, logActionTx } from "../services/audit";
+import { audit, auditTx } from "../services/audit";
 import { AuditAction } from "../services/audit-actions";
 import { validateAsset, validateAmount } from "../services/assets";
 import { rateLimited } from "../lib/rate-limit";
@@ -460,73 +460,6 @@ export default async function treasuryRoutes(app: FastifyInstance) {
       },
     });
   });
-
-  // -- sign treasury proposal -------------------------------------------------
-  app.post(
-    "/treasury/proposals/:id/sign",
-    {
-      ...rateLimited("treasurySubmit"),
-      schema: {
-        tags: ["Treasury"],
-        summary: "Sign treasury proposal",
-        description: "Records a signature for a treasury proposal.",
-      },
-    },
-    async (req) => {
-      const auth = requireUser(req);
-      const { id } = z.object({ id: z.string() }).parse(req.params);
-      const body = z.object({ signature: z.string() }).parse(req.body);
-
-      await prisma.$transaction(async (tx) => {
-        await logActionTx(tx, {
-          correlationId: req.id,
-          userId: auth.id,
-          actorPublicKey: auth.stellarPublicKey,
-          action: AuditAction.TREASURY_PROPOSAL_SIGNED,
-          entityType: "treasury_proposal",
-          entityId: id,
-          metadata: {
-            proposalId: id,
-          },
-        });
-      });
-
-      return { success: true, proposalId: id };
-    }
-  );
-
-  // -- submit treasury proposal -----------------------------------------------
-  app.post(
-    "/treasury/proposals/:id/submit",
-    {
-      ...rateLimited("treasurySubmit"),
-      schema: {
-        tags: ["Treasury"],
-        summary: "Submit treasury proposal",
-        description: "Submits a treasury proposal.",
-      },
-    },
-    async (req) => {
-      const auth = requireUser(req);
-      const { id } = z.object({ id: z.string() }).parse(req.params);
-
-      await prisma.$transaction(async (tx) => {
-        await logActionTx(tx, {
-          correlationId: req.id,
-          userId: auth.id,
-          actorPublicKey: auth.stellarPublicKey,
-          action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
-          entityType: "treasury_proposal",
-          entityId: id,
-          metadata: {
-            proposalId: id,
-          },
-        });
-      });
-
-      return { success: true, proposalId: id };
-    }
-  );
 
   // -- confirm treasury tx ----------------------------------------------------
   // Submitting a signed treasury envelope validates it and pushes it to

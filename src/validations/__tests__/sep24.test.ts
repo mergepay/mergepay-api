@@ -60,7 +60,7 @@ describe("sep24TransactionsQuerySchema — valid inputs", () => {
 describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
   it("validates valid deposit request parameters", () => {
     const validDeposit = {
-      asset_code: "USDC",
+      assetCode: "USDC",
       account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
       amount: "100.00",
     };
@@ -70,7 +70,7 @@ describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
 
   it("rejects deposit request with invalid asset code", () => {
     const invalid = {
-      asset_code: "INVALIDTOOLONG",
+      assetCode: "INVALIDTOOLONG",
       account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
     };
     const parsed = sep24DepositRequestSchema.safeParse(invalid);
@@ -79,7 +79,7 @@ describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
 
   it("rejects deposit request with malformed Stellar account address", () => {
     const invalid = {
-      asset_code: "USDC",
+      assetCode: "USDC",
       account: "BADACCOUNT",
     };
     const parsed = sep24DepositRequestSchema.safeParse(invalid);
@@ -88,7 +88,7 @@ describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
 
   it("validates valid withdrawal request parameters", () => {
     const validWithdraw = {
-      asset_code: "XLM",
+      assetCode: "XLM",
       amount: "50.5",
       account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
     };
@@ -98,7 +98,7 @@ describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
 
   it("rejects withdrawal request missing required amount", () => {
     const invalid = {
-      asset_code: "XLM",
+      assetCode: "XLM",
       account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
     };
     const parsed = sep24WithdrawRequestSchema.safeParse(invalid);

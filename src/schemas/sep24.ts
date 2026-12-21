@@ -70,10 +70,40 @@ import {
   sep24LangSchema,
   sep24MemoSchema,
   sep24MemoTypeSchema,
+  sep24MemoValueMessage,
   sep24NoParamsSchema,
   sep24StellarTransactionHashSchema,
   sep24TransactionHistoryQuerySchema,
 } from "../validations/sep24";
+
+/**
+ * Report an error when both spellings of an optional field are supplied with
+ * different values. The transform above keeps the snake_case value, so this
+ * check makes a contradiction a 400 instead of a silent choice.
+ */
+function addWireAliasConflicts(
+  data: object,
+  ctx: z.RefinementCtx,
+  pairs: ReadonlyArray<readonly [string, string]>
+): void {
+  const record = data as Record<string, unknown>;
+  for (const [snake, camel] of pairs) {
+    const snakeValue = record[snake];
+    const camelValue = record[camel];
+    if (snakeValue === undefined || camelValue === undefined) continue;
+    const agrees =
+      camel === "assetCode" && typeof snakeValue === "string" && typeof camelValue === "string"
+        ? snakeValue.toUpperCase() === camelValue.toUpperCase()
+        : snakeValue === camelValue;
+    if (!agrees) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [snake],
+        message: `${camel} and ${snake} must not disagree when both are supplied`,
+      });
+    }
+  }
+}
 
 /**
  * Request validation middleware for the SEP-24 deposit initiation endpoints.
@@ -336,32 +366,15 @@ const sep24DepositWireParamsSchema = z
     asset_issuer: sep24AccountSchema.nullable().optional(),
     assetIssuer: sep24AccountSchema.nullable().optional(),
   })
-  .passthrough()
-  .superRefine((data, ctx) => {
-    if (
-      data.asset_code &&
-      data.assetCode &&
-      data.asset_code.toUpperCase() !== data.assetCode.toUpperCase()
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["asset_code"],
-        message: "asset_code and assetCode must match when both are provided",
-      });
-    }
-    if (
-      data.asset_issuer &&
-      data.assetIssuer &&
-      data.asset_issuer !== data.assetIssuer
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["asset_issuer"],
-        message: "asset_issuer and assetIssuer must match when both are provided",
-      });
-    }
-  })
-  .transform((data) => {
+  .strict()
+  .transform((data, ctx) => {
+    addWireAliasConflicts(data, ctx, [
+      ["asset_code", "assetCode"],
+      ["asset_issuer", "assetIssuer"],
+      ["memo_type", "memoType"],
+      ["wallet_name", "walletName"],
+      ["wallet_url", "walletUrl"],
+    ]);
     const rawAssetCode = data.asset_code ?? data.assetCode;
     const memo = data.memo;
     const memoType = data.memo_type ?? data.memoType;
@@ -403,6 +416,16 @@ const sep24DepositWireParamsSchema = z
         message: "memo is required when memo_type is supplied",
       });
     }
+    if (data.memo && data.memoType) {
+      const memoIssue = sep24MemoValueMessage(data.memo, data.memoType, "memo");
+      if (memoIssue) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["memo"],
+          message: memoIssue,
+        });
+      }
+    }
   });
 
 /**
@@ -428,32 +451,15 @@ const sep24WithdrawWireParamsSchema = z
     asset_issuer: sep24AccountSchema.nullable().optional(),
     assetIssuer: sep24AccountSchema.nullable().optional(),
   })
-  .passthrough()
-  .superRefine((data, ctx) => {
-    if (
-      data.asset_code &&
-      data.assetCode &&
-      data.asset_code.toUpperCase() !== data.assetCode.toUpperCase()
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["asset_code"],
-        message: "asset_code and assetCode must match when both are provided",
-      });
-    }
-    if (
-      data.asset_issuer &&
-      data.assetIssuer &&
-      data.asset_issuer !== data.assetIssuer
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["asset_issuer"],
-        message: "asset_issuer and assetIssuer must match when both are provided",
-      });
-    }
-  })
-  .transform((data) => {
+  .strict()
+  .transform((data, ctx) => {
+    addWireAliasConflicts(data, ctx, [
+      ["asset_code", "assetCode"],
+      ["asset_issuer", "assetIssuer"],
+      ["memo_type", "memoType"],
+      ["wallet_name", "walletName"],
+      ["wallet_url", "walletUrl"],
+    ]);
     const rawAssetCode = data.asset_code ?? data.assetCode;
     const memo = data.memo;
     const memoType = data.memo_type ?? data.memoType;
@@ -502,6 +508,16 @@ const sep24WithdrawWireParamsSchema = z
         message: "memo is required when memo_type is supplied",
       });
     }
+    if (data.memo && data.memoType) {
+      const memoIssue = sep24MemoValueMessage(data.memo, data.memoType, "memo");
+      if (memoIssue) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["memo"],
+          message: memoIssue,
+        });
+      }
+    }
   });
 
 const sep24DepositRequestParamsSchema = z.object({
@@ -518,9 +534,9 @@ const isSep24RequestEnvelope = (value: unknown): value is { body: unknown } =>
   typeof value === "object" && value !== null && "body" in value;
 
 /** Parse one of the two supported SEP-24 parameter shapes without masking its validation errors. */
-const parseSep24Params = <T>(
-  wireSchema: z.ZodType<T>,
-  requestSchema: z.ZodType<T>,
+const parseSep24Params = <TW, TR>(
+  wireSchema: z.ZodType<TW, z.ZodTypeDef, unknown>,
+  requestSchema: z.ZodType<TR, z.ZodTypeDef, unknown>,
 ) =>
   z.preprocess((input, ctx) => {
     const schema = isSep24RequestEnvelope(input) ? requestSchema : wireSchema;

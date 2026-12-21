@@ -300,26 +300,45 @@ type Sep24MemoType = z.infer<typeof sep24MemoTypeSchema>;
  *   - id:   an unsigned 64-bit integer in decimal;
  *   - hash: 32 bytes, base64-encoded (as SEP-24 specifies for hash memos).
  */
+/**
+ * Validate a memo value against the Stellar memo type it will be sent as.
+ * Returns the issue message, or `undefined` when the value is valid.
+ * Shared with the wire-form schemas in src/schemas/sep24.ts so both the
+ * route contract and the parameter helpers apply the same memo rules.
+ */
+export function sep24MemoValueMessage(
+  memo: string,
+  memoType: Sep24MemoType,
+  field: string
+): string | undefined {
+  if (memoType === "text") {
+    if (Buffer.byteLength(memo, "utf8") > MEMO_TEXT_MAX_BYTES) {
+      return `${field} must be at most ${MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo type "text"`;
+    }
+    if (hasControlCharacter(memo)) {
+      return `${field} must not contain control characters`;
+    }
+    return undefined;
+  }
+  if (memoType === "id") {
+    if (!/^\d{1,20}$/.test(memo) || BigInt(memo) > MEMO_ID_MAX) {
+      return `${field} must be an unsigned 64-bit integer for memo type "id"`;
+    }
+    return undefined;
+  }
+  if (!MEMO_HASH_BASE64.test(memo) || Buffer.from(memo, "base64").length !== 32) {
+    return `${field} must be a base64-encoded 32-byte value for memo type "hash"`;
+  }
+  return undefined;
+}
+
 function refineMemoValue(
   memo: string,
   memoType: Sep24MemoType,
   field: string,
   ctx: z.RefinementCtx
 ): void {
-  let message: string | undefined;
-  if (memoType === "text") {
-    if (Buffer.byteLength(memo, "utf8") > MEMO_TEXT_MAX_BYTES) {
-      message = `${field} must be at most ${MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo type "text"`;
-    } else if (hasControlCharacter(memo)) {
-      message = `${field} must not contain control characters`;
-    }
-  } else if (memoType === "id") {
-    if (!/^\d{1,20}$/.test(memo) || BigInt(memo) > MEMO_ID_MAX) {
-      message = `${field} must be an unsigned 64-bit integer for memo type "id"`;
-    }
-  } else if (!MEMO_HASH_BASE64.test(memo) || Buffer.from(memo, "base64").length !== 32) {
-    message = `${field} must be a base64-encoded 32-byte value for memo type "hash"`;
-  }
+  const message = sep24MemoValueMessage(memo, memoType, field);
   if (message) {
     ctx.addIssue({ code: "custom", path: [field], message });
   }

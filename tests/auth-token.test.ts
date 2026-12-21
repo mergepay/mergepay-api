@@ -235,3 +235,41 @@ describe("verifyToken — claim and structure validation", () => {
     }
   });
 });
+
+describe("SEP-10 challenge verification & error response handling", () => {
+  it("exports valid challenge helper structure and testable time bound options", async () => {
+    const authService = await import("../src/services/auth");
+    expect(typeof authService.buildChallenge).toBe("function");
+    expect(typeof authService.verifyChallenge).toBe("function");
+    expect(typeof authService.classifySep10Error).toBe("function");
+    expect(typeof authService.validateChallengeTimeBounds).toBe("function");
+  });
+
+  it("classifies expired challenge messages correctly into CHALLENGE_EXPIRED", async () => {
+    const authService = await import("../src/services/auth");
+    const err = authService.classifySep10Error(new Error("transaction expired past max_time"));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as any).code).toBe("CHALLENGE_EXPIRED");
+  });
+
+  it("classifies invalid signature messages correctly into INVALID_SIGNATURE", async () => {
+    const authService = await import("../src/services/auth");
+    const err = authService.classifySep10Error(new Error("signature verification failed for transaction"));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as any).code).toBe("INVALID_SIGNATURE");
+  });
+
+  it("classifies home domain mismatch messages correctly into HOME_DOMAIN_MISMATCH", async () => {
+    const authService = await import("../src/services/auth");
+    const err = authService.classifySep10Error(new Error("home domain mismatch encountered"));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as any).code).toBe("HOME_DOMAIN_MISMATCH");
+  });
+
+  it("classifies network mismatch messages correctly into NETWORK_MISMATCH", async () => {
+    const authService = await import("../src/services/auth");
+    const err = authService.classifySep10Error(new Error("network passphrase mismatch"));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as any).code).toBe("NETWORK_MISMATCH");
+  });
+});

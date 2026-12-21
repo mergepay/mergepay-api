@@ -672,10 +672,10 @@ export function validateChallengeHomeDomain(
 ): string {
   const homeDomain = extractHomeDomain(tx);
   const targetAccount = account ?? firstOperationAccount(tx);
-  if (!homeDomain || !expectedDomain || homeDomain !== expectedDomain) {
+  if (!homeDomain || !expectedDomain || homeDomain.toLowerCase() !== expectedDomain.toLowerCase()) {
     homeDomainMismatch(targetAccount, homeDomain ?? undefined);
   }
-  return homeDomain;
+  return expectedDomain;
 }
 
 /**

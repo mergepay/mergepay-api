@@ -567,15 +567,15 @@ export async function startSep24InteractiveFlow(
   return { session, challenge };
 }
 
-/** Start a SEP-24 interactive deposit. */
-export function initiateSep24Deposit(
+/** Start a SEP-24 interactive deposit with strict asset and parameter validation. */
+export async function initiateSep24Deposit(
   params: Omit<StartSep24InteractiveParams, "kind">
 ): Promise<Sep24InteractiveStartResult> {
   return startSep24InteractiveFlow({ ...params, kind: "deposit" });
 }
 
-/** Start a SEP-24 interactive withdrawal (the payload must carry an amount). */
-export function initiateSep24Withdrawal(
+/** Start a SEP-24 interactive withdrawal with strict asset and parameter validation. */
+export async function initiateSep24Withdrawal(
   params: Omit<StartSep24InteractiveParams, "kind">
 ): Promise<Sep24InteractiveStartResult> {
   return startSep24InteractiveFlow({ ...params, kind: "withdrawal" });

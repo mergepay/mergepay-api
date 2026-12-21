@@ -420,7 +420,7 @@ function validateNativeIssuer<
 >(schema: z.ZodType<T>) {
   return schema
     .refine(
-      (value) => !(value.assetCode === "XLM" && value.assetIssuer),
+      (value) => !((value.assetCode === "XLM" || value.assetCode === "NATIVE") && value.assetIssuer),
       {
         message: "XLM is a native asset and does not take an issuer",
         path: ["assetIssuer"],

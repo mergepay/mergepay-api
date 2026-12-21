@@ -20,15 +20,7 @@ import { validateRequest } from "../middleware/validate-request";
 import { computeShares, isSettlementEngineError } from "../services/settlement";
 import { shortCode } from "../services/codes";
 import { serializeExpense } from "../serializers";
-import {
-  buildPage,
-  cursorFilter,
-  cursorOrderBy,
-  GROUP_LIST_MAX_PAGE_SIZE,
-  paginationQuerySchema,
-  requireCursor,
-  takeForPage,
-} from "../lib/pagination";
+import { GROUP_LIST_MAX_PAGE_SIZE } from "../lib/pagination";
 import { auditTx, logActionTx } from "../services/audit";
 import { AuditAction } from "../services/audit-actions";
 import { validateAsset } from "../services/assets";
@@ -38,7 +30,7 @@ import {
   updateExpenseSchema,
   type CreateExpenseInput,
   type UpdateExpenseInput,
-} from "../validations/expense";
+} from "../schemas/expense";
 import { expenseListQuerySchema, listGroupExpenses } from "../services/expenses";
 import { rateLimited } from "../lib/rate-limit";
 

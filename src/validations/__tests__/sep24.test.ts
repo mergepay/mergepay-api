@@ -55,7 +55,58 @@ describe("sep24TransactionsQuerySchema — valid inputs", () => {
 
     expect(result.success).toBe(true);
   });
+});
 
+describe("SEP-24 Deposit and Withdrawal Request Validation (#1291)", () => {
+  it("validates valid deposit request parameters", () => {
+    const validDeposit = {
+      asset_code: "USDC",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      amount: "100.00",
+    };
+    const parsed = sep24DepositRequestSchema.safeParse(validDeposit);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("rejects deposit request with invalid asset code", () => {
+    const invalid = {
+      asset_code: "INVALIDTOOLONG",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    };
+    const parsed = sep24DepositRequestSchema.safeParse(invalid);
+    expect(parsed.success).toBe(false);
+  });
+
+  it("rejects deposit request with malformed Stellar account address", () => {
+    const invalid = {
+      asset_code: "USDC",
+      account: "BADACCOUNT",
+    };
+    const parsed = sep24DepositRequestSchema.safeParse(invalid);
+    expect(parsed.success).toBe(false);
+  });
+
+  it("validates valid withdrawal request parameters", () => {
+    const validWithdraw = {
+      asset_code: "XLM",
+      amount: "50.5",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    };
+    const parsed = sep24WithdrawRequestSchema.safeParse(validWithdraw);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("rejects withdrawal request missing required amount", () => {
+    const invalid = {
+      asset_code: "XLM",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    };
+    const parsed = sep24WithdrawRequestSchema.safeParse(invalid);
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe("sep24TransactionsQuerySchema — limit and pagination", () => {
   it("accepts a string limit and coerces it to a number", () => {
     const result = sep24TransactionsQuerySchema.safeParse({ limit: "10" });
 

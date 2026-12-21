@@ -31,6 +31,8 @@ import { rateLimited } from "../lib/rate-limit";
 import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
+import { logActionTx } from "../services/audit";
+import { AuditAction } from "../services/audit-actions";
 import { requireGroupRole } from "../middleware";
 import { getTreasuryAccount } from "../services/treasury-stellar";
 import { isPositive } from "../services/money";
@@ -77,20 +79,40 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
     const threshold = group.treasuryRequiredSigners ?? 1;
 
     const { proposal, xdr, networkPassphrase } =
-      await treasuryProposalsService.create(
-        {
+      await prisma.$transaction(async (tx) => {
+        const created = await treasuryProposalsService.create(
+          {
+            groupId,
+            creatorId: auth.id,
+            creatorPublicKey: auth.stellarPublicKey,
+            destination: body.destination,
+            amount: body.amount,
+            assetCode: body.assetCode,
+            assetIssuer: body.assetIssuer ?? null,
+            memo: body.memo ?? null,
+            expiresInDays: body.expiresInDays,
+          },
+          threshold
+        );
+
+        await logActionTx(tx, {
+          userId: auth.id,
           groupId,
-          creatorId: auth.id,
-          creatorPublicKey: auth.stellarPublicKey,
-          destination: body.destination,
-          amount: body.amount,
-          assetCode: body.assetCode,
-          assetIssuer: body.assetIssuer ?? null,
-          memo: body.memo ?? null,
-          expiresInDays: body.expiresInDays,
-        },
-        threshold
-      );
+          actorPublicKey: auth.stellarPublicKey,
+          action: AuditAction.TREASURY_PROPOSAL_CREATED,
+          entityType: "treasury_proposal",
+          entityId: created.proposal.id,
+          metadata: {
+            destination: body.destination,
+            amount: body.amount,
+            assetCode: body.assetCode,
+            assetIssuer: body.assetIssuer ?? null,
+            threshold,
+          },
+        });
+
+        return created;
+      });
 
     return {
       proposal: serializeTreasuryProposal(proposal),

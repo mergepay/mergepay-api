@@ -184,7 +184,7 @@ function homeDomainMismatch(account?: string, receivedDomain?: string): never {
   }
   throw Errors.challengeHomeDomainMismatch(
     "Authentication challenge was issued for a different home domain. Request a new challenge from this server.",
-    { homeDomain: config.SEP10_HOME_DOMAIN }
+    { homeDomain: config.SEP10_HOME_DOMAIN, ...(receivedDomain ? { receivedHomeDomain: receivedDomain } : {}) }
   );
 }
 
@@ -672,10 +672,10 @@ export function validateChallengeHomeDomain(
 ): string {
   const homeDomain = extractHomeDomain(tx);
   const targetAccount = account ?? firstOperationAccount(tx);
-  if (!homeDomain || !expectedDomain || homeDomain !== expectedDomain) {
+  if (!homeDomain || !expectedDomain || homeDomain.toLowerCase() !== expectedDomain.toLowerCase()) {
     homeDomainMismatch(targetAccount, homeDomain ?? undefined);
   }
-  return homeDomain;
+  return expectedDomain;
 }
 
 /**

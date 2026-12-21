@@ -156,28 +156,12 @@ export type Sep24WithdrawAssetParams = z.infer<typeof sep24WithdrawAssetParamsSc
  */
 export const sep24DepositAssetGuard = validateRequest({
   query: sep24InitQuerySchema,
-  body: sep24DepositRequestSchema.superRefine((data, ctx) => {
-    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["assetIssuer"],
-        message: "Native XLM does not accept an assetIssuer",
-      });
-    }
-  }),
+  body: sep24DepositParamsSchema,
 });
 
 export const sep24WithdrawAssetGuard = validateRequest({
   query: sep24InitQuerySchema,
-  body: sep24WithdrawRequestSchema.superRefine((data, ctx) => {
-    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["assetIssuer"],
-        message: "Native XLM does not accept an assetIssuer",
-      });
-    }
-  }),
+  body: sep24WithdrawParamsSchema,
 });
 
 export const validateSep24DepositMiddleware = validateSep24Deposit;

@@ -59,7 +59,7 @@ interface Sep10FailureRule {
 const SEP10_FAILURE_RULES: readonly Sep10FailureRule[] = [
   {
     code: ErrorCode.CHALLENGE_EXPIRED,
-    pattern: /\b(expired past|has expired|transaction expired|timebound.*expired)\b/i,
+    pattern: /\b(expired past|has expired|transaction expired|timebound.*expired|challenge expired)\b/i,
     build: () =>
       Errors.challengeExpired(
         "Authentication challenge has expired. Request a new challenge and sign it promptly.",
@@ -100,7 +100,7 @@ const SEP10_FAILURE_RULES: readonly Sep10FailureRule[] = [
   },
   {
     code: ErrorCode.INVALID_SIGNATURE,
-    pattern: /\b(signatures?|signers?|thresholds?)\b/i,
+    pattern: /\b(signatures?|signers?|thresholds?|signature verification failed)\b/i,
     build: () =>
       Errors.challengeSignatureInvalid(
         "Challenge signature verification failed. Ensure the challenge is signed by the account's signing key(s) before submitting."

@@ -494,6 +494,7 @@ const GROUP_ROUTES: GroupRoute[] = [
   { method: "POST", path: "/groups/:groupId/treasury/proposals", role: "admin" },
   { method: "GET", path: "/groups/:groupId/treasury/proposals", role: "member" },
   { method: "POST", path: "/groups/:groupId/treasury/proposals/:proposalId/sign", role: "member" },
+  { method: "POST", path: "/groups/:groupId/treasury/proposals/:proposalId/reject", role: "admin" },
   { method: "GET", path: "/groups/:groupId/treasury/status", role: "member" },
   // src/routes/webhooks.ts — registration is admin-only (#700): a group
   // webhook streams the group's financial events to a caller-supplied URL.

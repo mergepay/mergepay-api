@@ -204,11 +204,13 @@ export type TreasuryProposalStatus =
   | "submitted"
   | "confirmed"
   | "failed"
+  | "expired"
   | "rejected";
 
 export const TERMINAL_PROPOSAL_STATUSES: ReadonlySet<string> = new Set([
   "confirmed",
   "failed",
+  "expired",
   "rejected",
 ]);
 
@@ -219,6 +221,7 @@ export const VALID_PROPOSAL_STATUS_TRANSITIONS: Record<string, ReadonlySet<strin
   submitted: new Set(["confirmed", "failed"]),
   confirmed: new Set(),
   failed: new Set(),
+  expired: new Set(),
   rejected: new Set(),
 };
 

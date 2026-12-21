@@ -46,6 +46,7 @@ export const AuditAction = {
   TREASURY_PROPOSAL_SIGNED: "treasury.proposal.signed",
   TREASURY_PROPOSAL_SUBMITTED: "treasury.proposal.submitted",
   TREASURY_PROPOSAL_EXPIRED: "treasury.proposal.expired",
+  TREASURY_PROPOSAL_REJECTED: "treasury.proposal.rejected",
   TREASURY_PROPOSAL_FAILED: "treasury.proposal.failed",
 
   // ── Treasury tx proposals (signature collector, caller-supplied XDR) ──
@@ -53,6 +54,7 @@ export const AuditAction = {
   TREASURY_TX_PROPOSAL_SIGNATURE_ADDED: "treasury.tx_proposal.signature_added",
   TREASURY_TX_PROPOSAL_READY: "treasury.tx_proposal.ready",
   TREASURY_TX_PROPOSAL_SUBMITTED: "treasury.tx_proposal.submitted",
+  TREASURY_TX_PROPOSAL_REJECTED: "treasury.tx_proposal.rejected",
   TREASURY_TX_PROPOSAL_FAILED: "treasury.tx_proposal.failed",
 
   // ── Settlements ─────────────────────────────────────────────────────

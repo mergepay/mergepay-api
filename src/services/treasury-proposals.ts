@@ -50,7 +50,7 @@ import { AppError, Errors } from "../errors";
 import { prisma } from "../db";
 import { stellar } from "./stellar";
 import { buildTreasuryPaymentXdr } from "./treasury-stellar";
-import { audit, auditMultisigActionTx } from "./audit";
+import { audit, auditMultisigActionTx, logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
 import { emitEvent, type MergepayEvent } from "./event";
 import {
@@ -58,6 +58,7 @@ import {
   proposalExpiryDate,
   treasuryProposalExpiryDaysSchema,
 } from "./treasury-proposal-expiry";
+import { assertValidProposalTransition } from "./treasury-validation";
 import {
   parseTreasurySignatures,
   serializeTreasurySignatures,
@@ -112,6 +113,7 @@ const STATUS = {
   submitted: "submitted",
   confirmed: "confirmed",
   failed: "failed",
+  rejected: "rejected",
 } as const;
 
 /**
@@ -448,6 +450,12 @@ export const treasuryProposalsService = {
             "Proposal is in a failed state and cannot accept signatures"
           );
         }
+        if (proposal.status === STATUS.rejected) {
+          throw Errors.conflict(
+            "proposal_rejected",
+            "Proposal has been rejected and cannot accept signatures"
+          );
+        }
 
         const baseTx = new Transaction(proposal.xdr, config.networkPassphrase);
         const message = baseTx.hash();
@@ -707,6 +715,69 @@ export const treasuryProposalsService = {
       announceTreasuryProposalEvent(event);
     }
     return result;
+  },
+
+  /**
+   * Reject a pending treasury proposal, recording the decision atomically with
+   * its audit row.
+   *
+   * Only an active proposal (`pending` / `awaiting_signatures`) can move to
+   * `rejected`; terminal states are refused by the shared state machine. The
+   * caller's group and admin role are enforced by the route, and the proposal's
+   * persisted `groupId` is checked here so a guessed id cannot cross groups.
+   */
+  async reject(args: {
+    proposalId: string;
+    groupId: string;
+    userId: string;
+    actorPublicKey?: string | null;
+    reason?: string | null;
+  }) {
+    return prisma.$transaction(async (tx) => {
+      const proposal = await tx.treasuryProposal.findUnique({
+        where: { id: args.proposalId },
+      });
+      if (!proposal || proposal.groupId !== args.groupId) {
+        throw Errors.notFound("Treasury proposal not found");
+      }
+      if (proposal.status === "expired") {
+        throw Errors.conflict(
+          "proposal_expired",
+          "Proposal has expired and can no longer be rejected"
+        );
+      }
+      assertValidProposalTransition(proposal.status, STATUS.rejected);
+
+      const reason = args.reason?.trim() ? args.reason.trim() : null;
+      const updated = await tx.treasuryProposal.update({
+        where: { id: proposal.id },
+        data: {
+          status: STATUS.rejected,
+          failureReason: reason,
+        },
+      });
+      const signatureCount = Array.isArray(proposal.signatures)
+        ? proposal.signatures.length
+        : 0;
+      await logActionTx(tx, {
+        actorId: args.userId,
+        actorPublicKey: args.actorPublicKey ?? null,
+        groupId: proposal.groupId,
+        action: AuditAction.TREASURY_PROPOSAL_REJECTED,
+        resourceType: "treasury_proposal",
+        resourceId: proposal.id,
+        outcome: "success",
+        metadata: {
+          txHash: proposal.txHash,
+          previousStatus: proposal.status,
+          newStatus: STATUS.rejected,
+          threshold: proposal.threshold,
+          signatureCount,
+          ...(reason ? { reason } : {}),
+        },
+      });
+      return updated;
+    });
   },
 
   /**

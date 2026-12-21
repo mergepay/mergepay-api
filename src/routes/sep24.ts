@@ -148,7 +148,7 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.post(
     "/sep24/deposit",
     {
-      preHandler: [app.authenticate, sep24DepositValidationMiddleware, sep24DepositAssetGuard],
+      preHandler: [app.authenticate, sep24DepositValidationMiddleware],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],
@@ -191,7 +191,7 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.post(
     "/sep24/withdraw",
     {
-      preHandler: [app.authenticate, sep24WithdrawValidationMiddleware, sep24WithdrawAssetGuard],
+      preHandler: [app.authenticate, sep24WithdrawValidationMiddleware],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],

@@ -159,14 +159,14 @@ async function authenticateSep10(req: FastifyRequest, _reply: FastifyReply) {
     const classified = classifySep10Error(err);
     req.log.warn(
       {
-        authFailure: "sep10_challenge_invalid",
+        authFailure: classified.code.toLowerCase(),
         errorCode: classified.code,
         errorMessage: classified.message,
         ip: req.ip,
         path: req.url,
         method: req.method,
       },
-      "SEP-10 authentication failed: invalid challenge transaction"
+      `SEP-10 authentication failed: ${classified.message}`
     );
     throw classified;
   }

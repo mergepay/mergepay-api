@@ -246,18 +246,47 @@ export const treasuryMultisigProposalPayloadSchema = z
   // server-built payment proposal; the route's Zod middleware reports an
   // unrecognized key with the standard 400 VALIDATION_ERROR envelope (#1080).
   .strict()
-  .refine(
-    (data) => {
-      if (data.assetCode !== "XLM" && data.assetCode !== "native" && !data.assetIssuer) {
-        return false;
-      }
-      return true;
-    },
-    {
-      message: "assetIssuer is required for non-native assets",
-      path: ["assetIssuer"],
+  .superRefine((data, ctx) => {
+    const isNative = data.assetCode === "XLM" || data.assetCode === "native";
+    if (!isNative && !data.assetIssuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "assetIssuer is required for non-native assets",
+        path: ["assetIssuer"],
+      });
     }
-  );
+    if (isNative && data.assetIssuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "assetIssuer must not be provided for native XLM",
+        path: ["assetIssuer"],
+      });
+    }
+    if (data.signers) {
+      const seen = new Set<string>();
+      for (let i = 0; i < data.signers.length; i++) {
+        const key = data.signers[i].publicKey;
+        if (seen.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "Duplicate signer public keys are not allowed",
+            path: ["signers", i, "publicKey"],
+          });
+        }
+        seen.add(key);
+      }
+      if (data.threshold !== undefined) {
+        const totalWeight = data.signers.reduce((sum, s) => sum + s.weight, 0);
+        if (data.threshold < 1 || data.threshold > totalWeight) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "threshold must be between 1 and total signer weight",
+            path: ["threshold"],
+          });
+        }
+      }
+    }
+  });
 
 export type TreasuryMultisigProposalPayload = z.infer<
   typeof treasuryMultisigProposalPayloadSchema
@@ -318,10 +347,20 @@ export const validateTreasuryTxProposalCreateRequest = validateRequest({
 });
 
 /**
+ * Path parameters for a group-scoped treasury proposal collection.
+ * Bounded so an oversized identifier is rejected at the door rather than
+ * reaching a database lookup.
+ */
+export const treasuryProposalGroupParamsSchema = z.object({
+  groupId: z.string().min(1, "Group ID is required").max(64),
+});
+
+/**
  * Request-validation middleware for server-built payment proposals
- * (`/groups/:groupId/treasury/proposals`) — issue #1080.
+ * (`/groups/:groupId/treasury/proposals`) — issues #1080, #1287.
  */
 export const validateTreasuryMultisigProposalCreateRequest = validateRequest({
+  params: treasuryProposalGroupParamsSchema,
   body: treasuryMultisigProposalPayloadSchema,
 });
 
@@ -353,15 +392,6 @@ export const treasuryHistoryQuerySchema = paginationQuerySchema.extend({
 export type TreasuryHistoryQuery = z.infer<typeof treasuryHistoryQuerySchema>;
 
 // ─── Treasury proposal mutation payloads ────────────────────────────────────
-
-/**
- * Path parameters for a group-scoped treasury proposal collection.
- * Bounded so an oversized identifier is rejected at the door rather than
- * reaching a database lookup.
- */
-export const treasuryProposalGroupParamsSchema = z.object({
-  groupId: z.string().min(1, "Group ID is required").max(64),
-});
 
 /** Path parameters for a single treasury proposal resource. */
 export const treasuryProposalParamsSchema = z.object({

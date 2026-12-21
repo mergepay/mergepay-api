@@ -319,6 +319,7 @@ export const treasuryProposalsService = {
           destination: params.destination,
           amount: params.amount,
           assetCode: params.assetCode,
+          assetIssuer: params.assetIssuer,
           threshold,
           expiresAt: created.expiresAt ? new Date(created.expiresAt).toISOString() : null,
         },

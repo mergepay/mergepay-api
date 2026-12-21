@@ -31,14 +31,22 @@ export interface MigrationHealthStatus {
   diagnostics: string[];
   remediation?: string[];
   pendingMigrationsCount?: number;
+  pendingMigrations?: string[];
+  driftDetails?: string[];
 }
 
 export type CommandRunner = (
   cmd: string,
-  opts?: { env?: Record<string, string | undefined>; stdio?: "pipe" | "inherit" | "ignore" }
+  opts?: {
+    env?: Record<string, string | undefined>;
+    stdio?: "pipe" | "inherit" | "ignore";
+    timeout?: number;
+  }
 ) => string | Buffer;
 
 const DRIFT_PREVIEW_LINES = 12;
+const VALIDATION_PREVIEW_LINES = 6;
+export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DRIFT_PREVIEW_COMMAND =
   "npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --script";
 const DEFAULT_MIGRATIONS_DIR = "prisma/migrations";
@@ -140,11 +148,74 @@ export function summarizeDriftDiagnostics(
   return lines;
 }
 
+export function isTimeoutError(err: unknown): boolean {
+  if (typeof err === "object" && err !== null) {
+    const candidate = err as { code?: unknown; killed?: unknown; signal?: unknown };
+    if (candidate.code === "ETIMEDOUT") return true;
+    if (candidate.killed === true && (candidate.signal === "SIGTERM" || candidate.signal === "SIGKILL")) {
+      return true;
+    }
+  }
+  const text = errorOutput(err);
+  return /\bETIMEDOUT\b|P1002|timed out/i.test(text);
+}
+
+export function extractValidationDiagnostics(
+  rawOutput: string,
+  databaseUrl?: string,
+  maxLines = VALIDATION_PREVIEW_LINES
+): string[] {
+  const lines = redactSecrets(rawOutput, databaseUrl)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^(?:at |command failed|npm |npx |environment variables loaded|prisma schema loaded)/i.test(
+          line
+        )
+    );
+
+  const unique: string[] = [];
+  for (const line of lines) {
+    if (!unique.includes(line)) {
+      unique.push(line);
+      if (unique.length >= maxLines) break;
+    }
+  }
+  return unique;
+}
+
+export function extractPendingMigrations(rawOutput: string): string[] {
+  const names: string[] = [];
+  const addName = (candidate: string) => {
+    const trimmed = candidate.trim().replace(/[.,;]+$/, "");
+    if (/^\d{8,14}_[A-Za-z0-9_-]+$/.test(trimmed) && !names.includes(trimmed)) {
+      names.push(trimmed);
+    }
+  };
+
+  for (const rawLine of rawOutput.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (/^\d{8,14}_[A-Za-z0-9_-]+$/.test(trimmed)) {
+      addName(trimmed);
+      continue;
+    }
+    const inlineMatch = trimmed.match(/have not yet been applied:\s*(.+)$/i);
+    if (inlineMatch) {
+      for (const part of inlineMatch[1].split(/[\s,]+/)) {
+        addName(part);
+      }
+    }
+  }
+  return names;
+}
+
 export function parseConnectionError(rawError: string): string {
-  if (rawError.includes("P1001") || /can't reach database server/i.test(rawError)) {
+  if (rawError.includes("P1001") || /can't reach database server|\bECONNREFUSED\b/i.test(rawError)) {
     return "Database server unreachable: Verify database host, port, and network reachability.";
   }
-  if (rawError.includes("P1002") || /timed out/i.test(rawError)) {
+  if (rawError.includes("P1002") || /timed out|\bETIMEDOUT\b/i.test(rawError)) {
     return "Database connection timed out: Server did not respond within timeout limit.";
   }
   if (rawError.includes("P1003") || /database does not exist/i.test(rawError)) {
@@ -218,9 +289,11 @@ export function checkMigrationHealth(options?: {
   databaseUrl?: string;
   execSyncFn?: CommandRunner;
   migrationsDir?: string;
+  commandTimeoutMs?: number;
 }): MigrationHealthStatus {
   const runner = options?.execSyncFn ?? execSync;
   const dbUrl = options?.databaseUrl ?? process.env.DATABASE_URL;
+  const commandTimeoutMs = options?.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const diagnostics: string[] = [];
 
   if (!dbUrl) {
@@ -234,15 +307,22 @@ export function checkMigrationHealth(options?: {
     };
   }
 
+  const execOpts = {
+    env: { ...process.env, DATABASE_URL: dbUrl },
+    stdio: "pipe" as const,
+    timeout: commandTimeoutMs,
+  };
+
   // 1. Validate Prisma schema syntax
   try {
-    runner("npx prisma validate", {
-      env: { ...process.env, DATABASE_URL: dbUrl },
-      stdio: "pipe",
-    });
+    runner("npx prisma validate", execOpts);
     diagnostics.push("✅ Prisma schema syntax and model relations verified");
-  } catch {
+  } catch (validateErr: unknown) {
     diagnostics.push("❌ Prisma schema validation failed: Syntax or model error detected");
+    const detailLines = extractValidationDiagnostics(errorOutput(validateErr), dbUrl);
+    for (const line of detailLines) {
+      diagnostics.push(`   ${line}`);
+    }
     return {
       healthy: false,
       statusCode: "schema_invalid",
@@ -266,10 +346,7 @@ export function checkMigrationHealth(options?: {
 
   // 2. Check Prisma migration status
   try {
-    const statusOutput = runner("npx prisma migrate status", {
-      env: { ...process.env, DATABASE_URL: dbUrl },
-      stdio: "pipe",
-    }).toString();
+    const statusOutput = runner("npx prisma migrate status", execOpts).toString();
 
     if (
       /following migration.*have not yet been applied/i.test(statusOutput) ||
@@ -277,10 +354,18 @@ export function checkMigrationHealth(options?: {
       /unapplied migration/i.test(statusOutput)
     ) {
       const match = statusOutput.match(/(\d+)\s+migration.*have not yet been applied/i);
-      const pendingCount = match ? parseInt(match[1], 10) : undefined;
+      const pendingNames = extractPendingMigrations(statusOutput);
+      const pendingCount = match
+        ? parseInt(match[1], 10)
+        : pendingNames.length > 0
+          ? pendingNames.length
+          : undefined;
       diagnostics.push("⚠️ Database has pending unapplied migrations");
       if (pendingCount !== undefined) {
         diagnostics.push(`ℹ️ ${pendingCount} migration(s) awaiting application`);
+      }
+      if (pendingNames.length > 0) {
+        diagnostics.push(`ℹ️ Pending migration(s): ${pendingNames.join(", ")}`);
       }
       return {
         healthy: false,
@@ -289,6 +374,7 @@ export function checkMigrationHealth(options?: {
         diagnostics,
         remediation: remediationFor("pending_migrations"),
         pendingMigrationsCount: pendingCount,
+        ...(pendingNames.length > 0 ? { pendingMigrations: pendingNames } : {}),
       };
     }
 
@@ -310,7 +396,7 @@ export function checkMigrationHealth(options?: {
     try {
       runner(
         "npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code",
-        { env: { ...process.env, DATABASE_URL: dbUrl }, stdio: "pipe" }
+        execOpts
       );
       diagnostics.push("✅ No drift between the database and prisma/schema.prisma");
     } catch (driftErr: unknown) {
@@ -319,7 +405,7 @@ export function checkMigrationHealth(options?: {
 
     if (driftError !== undefined) {
       const driftOutput = errorOutput(driftError);
-      if (/P100[0-3]|P1017|authentication failed/i.test(driftOutput)) {
+      if (isTimeoutError(driftError) || /P100[0-3]|P1017|authentication failed/i.test(driftOutput)) {
         throw driftError;
       }
 
@@ -362,7 +448,8 @@ export function checkMigrationHealth(options?: {
           diagnostics.push(`ℹ️ Preview truncated; run \`${DRIFT_PREVIEW_COMMAND}\` for the full diff.`);
         }
       }
-      if (driftLines.length === 0 && driftSql.length === 0) {
+      const driftDetails = [...driftLines, ...driftSql];
+      if (driftDetails.length === 0) {
         diagnostics.push("ℹ️ Run `npm run prisma:check-drift` to inspect the full SQL diff.");
       }
       return {
@@ -371,6 +458,7 @@ export function checkMigrationHealth(options?: {
         message: "Database schema has drifted from prisma/schema.prisma: add a migration to reconcile",
         diagnostics,
         remediation: remediationFor("schema_drift"),
+        ...(driftDetails.length > 0 ? { driftDetails } : {}),
       };
     }
 
@@ -406,10 +494,18 @@ export function checkMigrationHealth(options?: {
     }
     if (/have not yet been applied|unapplied migration/i.test(errorText)) {
       const match = errorText.match(/(\d+)\s+migrations?.*have not yet been applied/i);
-      const pendingCount = match ? parseInt(match[1], 10) : undefined;
+      const pendingNames = extractPendingMigrations(errorText);
+      const pendingCount = match
+        ? parseInt(match[1], 10)
+        : pendingNames.length > 0
+          ? pendingNames.length
+          : undefined;
       diagnostics.push("⚠️ Database has pending unapplied migrations");
       if (pendingCount !== undefined) {
         diagnostics.push(`ℹ️ ${pendingCount} migration(s) awaiting application`);
+      }
+      if (pendingNames.length > 0) {
+        diagnostics.push(`ℹ️ Pending migration(s): ${pendingNames.join(", ")}`);
       }
       return {
         healthy: false,
@@ -418,10 +514,13 @@ export function checkMigrationHealth(options?: {
         diagnostics,
         remediation: remediationFor("pending_migrations"),
         pendingMigrationsCount: pendingCount,
+        ...(pendingNames.length > 0 ? { pendingMigrations: pendingNames } : {}),
       };
     }
 
-    const connectionReason = parseConnectionError(errorText);
+    const connectionReason = isTimeoutError(err)
+      ? "Database connection timed out: Server did not respond within timeout limit."
+      : parseConnectionError(errorText);
     diagnostics.push(`❌ Migration status check failed: ${connectionReason}`);
     return {
       healthy: false,
@@ -459,6 +558,20 @@ export function formatHealthReport(status: MigrationHealthStatus): string {
   return lines.join("\n");
 }
 
+function parseTimeoutArg(args: readonly string[]): number | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith("--timeout=")) {
+      const parsed = Number(arg.slice("--timeout=".length));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } else if (arg === "--timeout" && i + 1 < args.length) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return undefined;
+}
+
 /** Testable CLI adapter retained for the existing migration-health script. */
 export function runMigrationHealthCli(
   args: readonly string[],
@@ -466,7 +579,12 @@ export function runMigrationHealthCli(
   exit: (code: number) => void = (code) => process.exit(code),
   options?: Parameters<typeof checkMigrationHealth>[0]
 ): number {
-  const result = checkMigrationHealth(options);
+  const cliTimeout = parseTimeoutArg(args);
+  const mergedOptions =
+    cliTimeout !== undefined && options?.commandTimeoutMs === undefined
+      ? { ...options, commandTimeoutMs: cliTimeout }
+      : options;
+  const result = checkMigrationHealth(mergedOptions);
   log(args.includes("--json") ? JSON.stringify(result, null, 2) : formatHealthReport(result));
   const exitCode = result.healthy ? 0 : 1;
   if (exitCode !== 0) exit(exitCode);

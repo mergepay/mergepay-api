@@ -13,7 +13,6 @@ describe("Treasury Proposal Audit Logging", () => {
       update: {},
       create: {
         id: userId,
-        name: "Audit Test User",
         stellarPublicKey: "GBTESTPUK77777777777777777777777777777777777777777777777",
       },
     });
@@ -22,7 +21,6 @@ describe("Treasury Proposal Audit Logging", () => {
       update: {},
       create: {
         id: groupId,
-        name: "Audit Test Group",
         treasuryEnabled: true,
         treasuryAccountPublicKey: "GBTESTPUK77777777777777777777777777777777777777777777777",
       },

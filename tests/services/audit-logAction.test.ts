@@ -31,10 +31,12 @@ vi.mock("../../src/lib/audit-logger", async (importOriginal) => {
 });
 
 import {
+  auditMultisigActionTx,
   logAction,
   logActionTx,
   type LogActionParams,
 } from "../../src/services/audit";
+import { AuditAction } from "../../src/services/audit-actions";
 import { AUDIT_REDACTED } from "../../src/lib/audit-logger";
 
 const prisma = h.prisma;
@@ -178,5 +180,68 @@ describe("logActionTx — atomic audit writes inside a transaction (#660)", () =
     await expect(logActionTx(tx, groupCreate)).rejects.toThrow(
       "audit write failed"
     );
+  });
+});
+
+describe("auditMultisigActionTx — treasury proposal audit integration (#1104)", () => {
+  it.each([
+    [
+      AuditAction.TREASURY_PROPOSAL_CREATED,
+      { txHash: "abc123", threshold: 2, expiresAt: "2026-12-31T00:00:00.000Z" },
+    ],
+    [
+      AuditAction.TREASURY_PROPOSAL_SIGNED,
+      { signerPublicKey: "GSIGNER", txHash: "abc123", signatureCount: 1, threshold: 2 },
+    ],
+    [
+      AuditAction.TREASURY_PROPOSAL_SUBMITTED,
+      { txHash: "abc123", stellarTxHash: "def456", signatureCount: 2, threshold: 2 },
+    ],
+  ])(
+    "persists %s through logActionTx on the caller's transaction",
+    async (action, metadata) => {
+      const tx = fakeTx();
+
+      await auditMultisigActionTx(tx, {
+        userId: "user_1",
+        groupId: "group_1",
+        proposalId: "proposal_1",
+        actorPublicKey: "GACTOR",
+        action,
+        metadata: { ...metadata, privateKey: "S-SECRET-KEY" },
+      });
+
+      expect(tx.auditLog.create).toHaveBeenCalledTimes(1);
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+      const { data } = tx.auditLog.create.mock.calls[0][0];
+      expect(data).toMatchObject({
+        userId: "user_1",
+        groupId: "group_1",
+        action,
+        entityType: "treasury_proposal",
+        entityId: "proposal_1",
+      });
+      expect(data.metadata).toMatchObject({
+        ...metadata,
+        actorPublicKey: "GACTOR",
+        outcome: "success",
+        privateKey: AUDIT_REDACTED,
+      });
+    }
+  );
+
+  it("propagates a failed audit write so the proposal mutation rolls back", async () => {
+    const tx = fakeTx();
+    tx.auditLog.create.mockRejectedValueOnce(new Error("audit store unavailable"));
+
+    await expect(
+      auditMultisigActionTx(tx, {
+        userId: "user_1",
+        groupId: "group_1",
+        proposalId: "proposal_1",
+        action: AuditAction.TREASURY_PROPOSAL_CREATED,
+        metadata: { txHash: "abc123" },
+      })
+    ).rejects.toThrow("audit store unavailable");
   });
 });

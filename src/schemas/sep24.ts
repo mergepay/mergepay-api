@@ -194,6 +194,86 @@ export const sep24DepositInitiationSchema = z.object({
   body: sep24DepositRequestSchema,
 });
 
+const SEP24_INIT_MEMO_TEXT_MAX_BYTES = 28;
+const SEP24_INIT_MEMO_ID_MAX = 18446744073709551615n;
+const SEP24_INIT_MEMO_HASH_RE = /^[A-Za-z0-9+/]{43}=$/;
+
+/**
+ * Strict Zod schema for SEP-24 deposit initiate wire payloads (#1290).
+ *
+ * Enforces alphanumeric `asset_code` (1–12 chars), a valid 56-char `G…` StrKey
+ * `account`, positive 7-decimal `amount`, and paired Stellar `memo` / `memo_type`.
+ */
+export const sep24DepositInitiateSchema = z
+  .object({
+    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
+    account: sep24AccountSchema,
+    asset_issuer: sep24AccountSchema.nullable().optional(),
+    amount: sep24AmountSchema.optional(),
+    memo: sep24MemoSchema,
+    memo_type: sep24MemoTypeSchema.optional(),
+    lang: sep24LangSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.asset_code === "XLM" || data.asset_code === "NATIVE") && data.asset_issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "XLM is a native asset and does not take an asset_issuer",
+      });
+    }
+    if (data.memo && !data.memo_type) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["memo_type"],
+        message: "memo_type is required when memo is supplied",
+      });
+    }
+    if (data.memo_type && !data.memo) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["memo"],
+        message: "memo is required when memo_type is supplied",
+      });
+    }
+    if (data.memo && data.memo_type) {
+      if (data.memo_type === "text") {
+        if (Buffer.byteLength(data.memo, "utf8") > SEP24_INIT_MEMO_TEXT_MAX_BYTES) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["memo"],
+            message: `memo must be at most ${SEP24_INIT_MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo_type "text"`,
+          });
+        }
+      } else if (data.memo_type === "id") {
+        if (!/^\d{1,20}$/.test(data.memo) || BigInt(data.memo) > SEP24_INIT_MEMO_ID_MAX) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["memo"],
+            message: 'memo must be an unsigned 64-bit integer for memo_type "id"',
+          });
+        }
+      } else if (
+        !SEP24_INIT_MEMO_HASH_RE.test(data.memo) ||
+        Buffer.from(data.memo, "base64").length !== 32
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["memo"],
+          message: 'memo must be a base64-encoded 32-byte value for memo_type "hash"',
+        });
+      }
+    }
+  });
+
+export type Sep24DepositInitiateInput = z.infer<typeof sep24DepositInitiateSchema>;
+
+export const sep24DepositInitiateValidationMiddleware = validateRequest({
+  query: sep24InitQuerySchema,
+  body: sep24DepositInitiateSchema,
+});
+
 /**
  * Dedicated schema for SEP-24 withdrawal initiation parameters.
  */

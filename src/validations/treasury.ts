@@ -198,7 +198,7 @@ export type TreasurySignatureSubmitInput = z.infer<
 >;
 
 
-const DECIMAL_AMOUNT = /^\d+(\.\d+)?$/;
+const DECIMAL_AMOUNT = /^\d+(\.\d{1,7})?$/;
 
 /**
  * Strict decimal amount schema for treasury multisig proposals:
@@ -211,11 +211,11 @@ export const treasuryAmountSchema = z
   })
   .trim()
   .min(1, "Amount is required")
-  .regex(DECIMAL_AMOUNT, "Amount must be a positive decimal number")
+  .regex(DECIMAL_AMOUNT, "Amount must be a positive decimal number with at most 7 decimal places")
   .refine(
     (val) => {
       const num = Number(val);
-      return !Number.isNaN(num) && num > 0;
+      return Number.isFinite(num) && num > 0;
     },
     "Amount must be greater than zero"
   );

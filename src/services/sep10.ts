@@ -184,7 +184,7 @@ function homeDomainMismatch(account?: string, receivedDomain?: string): never {
   }
   throw Errors.challengeHomeDomainMismatch(
     "Authentication challenge was issued for a different home domain. Request a new challenge from this server.",
-    { homeDomain: config.SEP10_HOME_DOMAIN, ...(receivedDomain ? { receivedHomeDomain: receivedDomain } : {}) }
+    { homeDomain: config.SEP10_HOME_DOMAIN }
   );
 }
 

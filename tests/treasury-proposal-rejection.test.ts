@@ -34,6 +34,7 @@ const h = vi.hoisted(() => {
     delete: vi.fn(),
     deleteMany: vi.fn(),
     count: vi.fn(async () => 0),
+    $queryRaw: vi.fn().mockResolvedValue(undefined),
   });
   const prisma: any = {
     user: model(),
@@ -47,6 +48,7 @@ const h = vi.hoisted(() => {
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),
+    $queryRaw: vi.fn().mockResolvedValue(undefined),
     $disconnect: vi.fn(),
   };
   return { prisma };

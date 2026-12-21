@@ -45,7 +45,9 @@ import {
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
+  sep24DepositAssetGuard,
   sep24DepositValidationMiddleware,
+  sep24WithdrawAssetGuard,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
 
@@ -143,7 +145,7 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.post(
     "/sep24/deposit",
     {
-      preHandler: [app.authenticate, sep24DepositValidationMiddleware],
+      preHandler: [app.authenticate, sep24DepositValidationMiddleware, sep24DepositAssetGuard],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],
@@ -185,7 +187,7 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.post(
     "/sep24/withdraw",
     {
-      preHandler: [app.authenticate, sep24WithdrawValidationMiddleware],
+      preHandler: [app.authenticate, sep24WithdrawValidationMiddleware, sep24WithdrawAssetGuard],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],

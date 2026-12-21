@@ -99,6 +99,87 @@ export const validateSep24Withdraw = validateRequest({
   body: sep24WithdrawRequestSchema,
 });
 
+/**
+ * Strict Zod schema for SEP-24 deposit asset & account parameters (#1291).
+ *
+ * Validates `asset_code`, `asset_issuer`, `amount`, and `account` in SEP-24
+ * wire format, rejecting malformed asset codes, non-StrKey Stellar public keys,
+ * non-positive or >7-decimal amounts, and issuers supplied for native XLM.
+ */
+export const sep24DepositAssetParamsSchema = z
+  .object({
+    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
+    asset_issuer: sep24AccountSchema.nullable().optional(),
+    amount: sep24AmountSchema.optional(),
+    account: sep24AccountSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.asset_code === "XLM" || data.asset_code === "NATIVE") && data.asset_issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "Native XLM does not accept an asset_issuer",
+      });
+    }
+  });
+
+/**
+ * Strict Zod schema for SEP-24 withdrawal asset & account parameters (#1291).
+ * Requires `amount` in addition to `asset_code`.
+ */
+export const sep24WithdrawAssetParamsSchema = z
+  .object({
+    asset_code: sep24AssetCodeShapeSchema.transform((v) => v.toUpperCase()),
+    asset_issuer: sep24AccountSchema.nullable().optional(),
+    amount: sep24AmountSchema,
+    account: sep24AccountSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.asset_code === "XLM" || data.asset_code === "NATIVE") && data.asset_issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "Native XLM does not accept an asset_issuer",
+      });
+    }
+  });
+
+export type Sep24DepositAssetParams = z.infer<typeof sep24DepositAssetParamsSchema>;
+export type Sep24WithdrawAssetParams = z.infer<typeof sep24WithdrawAssetParamsSchema>;
+
+/**
+ * Fastify preHandler guard ensuring SEP-24 deposit/withdrawal asset parameters
+ * (`assetCode`, `assetIssuer`, `amount`, `account`) pass strict Zod validation
+ * before reaching the anchor service layer (#1291).
+ */
+export const sep24DepositAssetGuard = validateRequest({
+  query: sep24InitQuerySchema,
+  body: sep24DepositRequestSchema.superRefine((data, ctx) => {
+    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["assetIssuer"],
+        message: "Native XLM does not accept an assetIssuer",
+      });
+    }
+  }),
+});
+
+export const sep24WithdrawAssetGuard = validateRequest({
+  query: sep24InitQuerySchema,
+  body: sep24WithdrawRequestSchema.superRefine((data, ctx) => {
+    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["assetIssuer"],
+        message: "Native XLM does not accept an assetIssuer",
+      });
+    }
+  }),
+});
+
 export const validateSep24DepositMiddleware = validateSep24Deposit;
 export const validateSep24WithdrawMiddleware = validateSep24Withdraw;
 /** Aliases for explicit middleware naming (#867). */
@@ -174,6 +255,30 @@ const sep24DepositWireParamsSchema = z
     assetIssuer: sep24AccountSchema.nullable().optional(),
   })
   .passthrough()
+  .superRefine((data, ctx) => {
+    if (
+      data.asset_code &&
+      data.assetCode &&
+      data.asset_code.toUpperCase() !== data.assetCode.toUpperCase()
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_code"],
+        message: "asset_code and assetCode must match when both are provided",
+      });
+    }
+    if (
+      data.asset_issuer &&
+      data.assetIssuer &&
+      data.asset_issuer !== data.assetIssuer
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "asset_issuer and assetIssuer must match when both are provided",
+      });
+    }
+  })
   .transform((data) => {
     const rawAssetCode = data.asset_code ?? data.assetCode;
     const memo = data.memo;
@@ -195,7 +300,7 @@ const sep24DepositWireParamsSchema = z
         message: "asset_code is required",
       });
     }
-    if (data.assetCode === "XLM" && data.assetIssuer) {
+    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["asset_issuer"],
@@ -242,6 +347,30 @@ const sep24WithdrawWireParamsSchema = z
     assetIssuer: sep24AccountSchema.nullable().optional(),
   })
   .passthrough()
+  .superRefine((data, ctx) => {
+    if (
+      data.asset_code &&
+      data.assetCode &&
+      data.asset_code.toUpperCase() !== data.assetCode.toUpperCase()
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_code"],
+        message: "asset_code and assetCode must match when both are provided",
+      });
+    }
+    if (
+      data.asset_issuer &&
+      data.assetIssuer &&
+      data.asset_issuer !== data.assetIssuer
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asset_issuer"],
+        message: "asset_issuer and assetIssuer must match when both are provided",
+      });
+    }
+  })
   .transform((data) => {
     const rawAssetCode = data.asset_code ?? data.assetCode;
     const memo = data.memo;
@@ -270,7 +399,7 @@ const sep24WithdrawWireParamsSchema = z
         message: "amount is required for withdrawal",
       });
     }
-    if (data.assetCode === "XLM" && data.assetIssuer) {
+    if ((data.assetCode === "XLM" || data.assetCode === "NATIVE") && data.assetIssuer) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["asset_issuer"],

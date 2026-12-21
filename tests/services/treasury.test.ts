@@ -23,6 +23,7 @@ const h = vi.hoisted(() => {
       create: vi.fn(),
     },
     auditLog: { create: vi.fn() },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),
@@ -351,6 +352,18 @@ describe("treasurySignaturesService.submitSignature", () => {
       requiredWeight: 6,
       stellarTxHash: null,
     });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        entityId: PROPOSAL_ID,
+        action: "treasury.tx_proposal.pending_updated",
+        metadata: expect.objectContaining({
+          previousRequiredWeight: 10,
+          requiredWeight: 6,
+          totalWeight: 5,
+          outcome: "success",
+        }),
+      }),
+    });
     expect(stellar.submitSigned).not.toHaveBeenCalled();
   });
 
@@ -547,5 +560,20 @@ describe("treasurySignaturesService.submitSignature", () => {
 
     expect(storedProposal.status).toBe(STATUS.failed);
     expect(storedProposal.failureReason).toContain("tx_bad_seq");
+    const failures = vi.mocked(prisma.auditLog.create).mock.calls
+      .map(([args]) => args.data)
+      .filter((data) => data.action === "treasury.tx_proposal.failed");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      entityId: PROPOSAL_ID,
+      userId: "admin2",
+      metadata: {
+        actorPublicKey: admin2.publicKey(),
+        outcome: "failure",
+        reason: "UPSTREAM_ERROR",
+        status: STATUS.failed,
+      },
+    });
+    expect(JSON.stringify(failures)).not.toContain("tx_bad_seq");
   });
 });

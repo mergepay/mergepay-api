@@ -99,6 +99,7 @@ const h = vi.hoisted(() => {
         return data;
       }),
     },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     ),

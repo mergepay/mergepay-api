@@ -11,6 +11,7 @@ import {
   openApiIdParams,
 } from "../lib/openapi";
 import { anchorService } from "../services/anchor";
+import { completeSep24Interactive } from "../services/sep24";
 import { stellar } from "../services/stellar";
 import { auditTx } from "../services/audit";
 import { AuditAction } from "../services/audit-actions";
@@ -240,14 +241,8 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
       }
 
       try {
-        const anchor = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
-        const token = await anchorService.getToken(
-          anchor.webAuthEndpoint,
-          signedXdr
-        );
-        const result = await anchorService.startInteractive({
-          transferServer: anchor.transferServerSep24,
-          token,
+        const { token, interactive: result } = await completeSep24Interactive({
+          signedXdr,
           kind: "withdrawal",
           assetCode: withdrawal.assetCode,
           account: auth.stellarPublicKey,

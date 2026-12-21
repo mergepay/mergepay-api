@@ -587,7 +587,8 @@ export const treasuryProposalsService = {
 
         // Signature persistence, proposal status, and audit records must
         // commit together. A failed audit write must roll back the mutation.
-        for (const pk of verified.slice(stored.length).map((s) => s.publicKey)) {
+        for (const signature of verified.slice(stored.length)) {
+          const pk = signature.publicKey;
           const signerUserId = memberUserIds.get(pk) ?? null;
           await auditMultisigActionTx(tx, {
             userId: signerUserId,
@@ -596,6 +597,11 @@ export const treasuryProposalsService = {
             action: AuditAction.TREASURY_PROPOSAL_SIGNED,
             proposalId: proposal.id,
             metadata: {
+              // Proposal id and signing timestamp are mirrored into metadata
+              // alongside the actor key so every audit row is self-contained
+              // when queried by action or proposal (#1064).
+              proposalId: proposal.id,
+              timestamp: signature.signedAt ?? now,
               signerPublicKey: pk,
               previousSignatureCount: stored.length,
               previousStatus: proposal.status,

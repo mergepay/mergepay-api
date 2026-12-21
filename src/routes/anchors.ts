@@ -16,7 +16,11 @@ import {
   sep24LifecycleAction,
 } from "../services/sep24-audit";
 import { rateLimited } from "../lib/rate-limit";
-import { applySep24Callback, startSep24InteractiveFlow } from "../services/sep24";
+import {
+  applySep24Callback,
+  completeSep24Interactive,
+  startSep24InteractiveFlow,
+} from "../services/sep24";
 import {
   buildPage,
   cursorFilter,
@@ -249,11 +253,8 @@ export default async function anchorRoutes(app: FastifyInstance) {
         throw Errors.notFound("Anchor session not found");
       }
 
-      const t = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
-      const token = await anchorService.getToken(t.webAuthEndpoint, body.signedXdr);
-      const interactive = await anchorService.startInteractive({
-        transferServer: t.transferServerSep24,
-        token,
+      const { token, interactive } = await completeSep24Interactive({
+        signedXdr: body.signedXdr,
         kind: session.kind as "deposit" | "withdrawal",
         assetCode: session.assetCode,
         account: auth.stellarPublicKey,

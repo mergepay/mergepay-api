@@ -432,6 +432,10 @@ export const treasurySignaturesService = {
             actorPublicKey: sig.publicKey,
             action: AuditAction.TREASURY_TX_PROPOSAL_SIGNATURE_ADDED,
             metadata: {
+              // Proposal id and signing timestamp make each signature row
+              // traceable on its own (#1064).
+              proposalId: proposal.id,
+              timestamp: new Date().toISOString(),
               signerPublicKey: sig.publicKey,
               // The transaction this signature contributes weight to.
               txHash: proposal.txHash,

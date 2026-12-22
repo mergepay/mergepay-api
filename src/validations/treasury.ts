@@ -93,3 +93,33 @@ export const treasuryThresholdUpdateSchema = z.object({
 });
 
 export type TreasuryThresholdUpdateInput = z.infer<typeof treasuryThresholdUpdateSchema>;
+/** Strict request payloads for multisig payment proposals (Issue #1163). */
+import { mpMemoSchema, stellarAccountIdSchema } from "../lib/stellar-validation";
+
+export const treasuryProposalParamsSchema = z.object({
+  groupId: z.string().min(1).max(64),
+}).strict();
+
+export const treasuryProposalSignParamsSchema = treasuryProposalParamsSchema.extend({
+  proposalId: z.string().min(1).max(64),
+}).strict();
+
+export const treasuryProposalCreateSchema = z.object({
+  destination: stellarAccountIdSchema,
+  amount: z.string().regex(/^(?:0|[1-9]\\d*)(?:\\.\\d{1,7})?$/, "Invalid Stellar amount")
+    .refine((amount) => Number(amount) > 0, "Amount must be positive"),
+  assetCode: z.string().min(1).max(12).regex(/^[a-zA-Z0-9]+$/),
+  assetIssuer: stellarAccountIdSchema.nullable().optional(),
+  memo: mpMemoSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.assetCode !== "XLM" && !value.assetIssuer) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["assetIssuer"], message: "Asset issuer is required for non-native assets" });
+  }
+  if (value.assetCode === "XLM" && value.assetIssuer) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["assetIssuer"], message: "Native XLM must not specify an issuer" });
+  }
+});
+
+export const treasuryProposalSignSchema = z.object({
+  signedXdr: z.string().min(1).max(100000),
+}).strict();

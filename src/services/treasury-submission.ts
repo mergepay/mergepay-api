@@ -23,9 +23,7 @@ export async function submitTreasuryTransaction(
   } catch (error) {
     const rejection = error instanceof AppError
       ? error
-      : Errors.upstream(
-          `Stellar rejected the multisig transaction: ${error instanceof Error ? error.message : String(error)}`
-        );
+      : Errors.upstream("Stellar rejected the multisig transaction");
     throw new SubmissionFailure(rejection, actorPublicKey, version);
   }
 }

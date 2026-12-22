@@ -459,7 +459,7 @@ function checkMigrationHealthOnce(options?: {
         diagnostics.push(
           `❌ Drift check could not complete: \`prisma migrate diff\` exited with code ${status}`
         );
-        const errorPreview = extractDriftSql(driftOutput, dbUrl);
+        const errorPreview = extractValidationDiagnostics(driftOutput, dbUrl);
         for (const line of errorPreview) {
           diagnostics.push(`     ${line}`);
         }

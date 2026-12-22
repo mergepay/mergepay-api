@@ -6,7 +6,13 @@
  * invalid inputs before they reach the database.
  */
 import { describe, it, expect } from "vitest";
-import { sep24TransactionsQuerySchema, sep24DepositRequestSchema, sep24WithdrawRequestSchema } from "../sep24";
+import { ZodError } from "zod";
+import {
+  sep24TransactionsQuerySchema,
+  sep24DepositRequestSchema,
+  sep24WithdrawRequestSchema,
+  sep24TransactionQuerySchema,
+} from "../sep24";
 
 describe("sep24TransactionsQuerySchema — valid inputs", () => {
   it("accepts an empty query and applies pagination defaults", () => {
@@ -227,5 +233,107 @@ describe("sep24TransactionsQuerySchema — invalid inputs", () => {
     });
 
     expect(result.success).toBe(false);
+  });
+});
+
+/**
+ * Unit tests for `sep24TransactionQuerySchema` — the single-transaction
+ * status poll (`GET /api/sep24/transaction`) — Issue #1226.
+ *
+ * `id` here is either Mergepay's own session id or the anchor's own
+ * `stellar_transaction_id`, both opaque identifiers of the same shape; the
+ * route does not accept a separate `asset_code`/`asst_code` filter for a
+ * single-transaction lookup (that belongs to the list endpoint's
+ * `sep24TransactionsQuerySchema` above), so these tests pin what this schema
+ * does validate: a required, bounded, pattern-checked `id`, an optional
+ * `lang`, and rejection of any other field via `.strict()`. The route calls
+ * `sep24TransactionQuerySchema.parse(req.query)` directly (see
+ * `src/routes/sep24.ts`), and a thrown `ZodError` is mapped to an HTTP 400 by
+ * the global error handler (`src/plugins/error-handler.ts`), so a
+ * `ZodError` thrown by `.parse()` here is exactly the condition under which a
+ * real request to that route receives a 400 Bad Request.
+ */
+describe("sep24TransactionQuerySchema — valid inputs", () => {
+  it("accepts a bare id", () => {
+    const result = sep24TransactionQuerySchema.safeParse({ id: "session_abc123" });
+
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.id).toBe("session_abc123");
+      expect(result.data.lang).toBeUndefined();
+    }
+  });
+
+  it("accepts an anchor-shaped stellar_transaction_id value passed as id", () => {
+    const stellarTxId = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddee";
+    const result = sep24TransactionQuerySchema.safeParse({ id: stellarTxId });
+
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.data.id).toBe(stellarTxId);
+  });
+
+  it("accepts id with a valid lang", () => {
+    const result = sep24TransactionQuerySchema.safeParse({
+      id: "session_abc123",
+      lang: "en",
+    });
+
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.data.lang).toBe("en");
+  });
+
+  it(".parse() returns the same valid data", () => {
+    const parsed = sep24TransactionQuerySchema.parse({ id: "session_abc123" });
+    expect(parsed).toEqual({ id: "session_abc123" });
+  });
+});
+
+describe("sep24TransactionQuerySchema — invalid inputs (would 400 at the route)", () => {
+  it("rejects a missing id", () => {
+    const result = sep24TransactionQuerySchema.safeParse({});
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an empty-string id", () => {
+    const result = sep24TransactionQuerySchema.safeParse({ id: "" });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an id over 120 characters", () => {
+    const result = sep24TransactionQuerySchema.safeParse({ id: "a".repeat(121) });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an id containing characters outside the opaque-identifier pattern", () => {
+    const result = sep24TransactionQuerySchema.safeParse({
+      id: "session_abc123; DROP TABLE anchor_sessions;",
+    });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an unknown query parameter via .strict()", () => {
+    const result = sep24TransactionQuerySchema.safeParse({
+      id: "session_abc123",
+      asset_code: "USDC",
+    });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an invalid lang value", () => {
+    const result = sep24TransactionQuerySchema.safeParse({
+      id: "session_abc123",
+      lang: "not-a-real-lang-tag!!",
+    });
+
+    expect(result.success).toBe(false);
+  });
+
+  it(".parse() throws a ZodError — the exact condition the route's error handler maps to HTTP 400", () => {
+    expect(() => sep24TransactionQuerySchema.parse({})).toThrow(ZodError);
   });
 });

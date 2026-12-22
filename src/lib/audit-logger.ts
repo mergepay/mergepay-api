@@ -132,6 +132,12 @@ export interface AuditEventInput {
   metadata?: Record<string, unknown>;
   /** Correlation id linking the event to the request or worker job that caused it. */
   correlationId?: string | null;
+  /**
+   * Pino level for the line. Defaults to `info`; the audit service uses
+   * `error` when the line is the fallback mirror of a durable write that
+   * failed (#1096), so a lost audit row reaches error-level alerting.
+   */
+  level?: "info" | "error";
 }
 
 /** Internal logger. Created lazily so tests can replace the destination. */
@@ -174,7 +180,9 @@ export function emitAuditEvent(input: AuditEventInput): void {
     const failureByActionName = input.action.endsWith(".failed") || input.action.endsWith("_failed") || input.action.includes("validation_failed");
     const outcome = input.outcome ?? (failureByActionName ? "failure" : "success");
 
-    getLogger().info(
+    const logger = getLogger();
+    const write = input.level === "error" ? logger.error.bind(logger) : logger.info.bind(logger);
+    write(
       {
         event: AUDIT_EVENT_NAME,
         timestamp: new Date().toISOString(),

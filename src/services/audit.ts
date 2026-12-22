@@ -19,6 +19,17 @@ import { isRecord, serializeAuditMetadata } from "../schemas/json-metadata";
  * operation the audit record documents.
  */
 function emitTelemetry(data: ReturnType<typeof auditData>): void {
+  // Guarded as a whole, not only inside emitAuditEvent: this runs after a
+  // committed write (or inside a caller's transaction), and nothing here may
+  // turn that success into a reported failure or a rollback (#1096).
+  try {
+    emitTelemetryUnsafe(data);
+  } catch {
+    // ignore — telemetry is best-effort
+  }
+}
+
+function emitTelemetryUnsafe(data: ReturnType<typeof auditData>): void {
   const { actorType, actorPublicKey, outcome } = data.metadata;
   emitAuditEvent({
     action: data.action,
@@ -84,38 +95,219 @@ export function auditData(params: AuditParams) {
   };
 }
 
-/** Best-effort audit log write. Never throws into the request path. */
-export async function audit(params: AuditParams): Promise<void> {
-  try {
-    const data = auditData(params);
-    await prisma.auditLog.create({ data });
-    emitTelemetry(data);
-  } catch (err) {
-    // Swallow — auditing outside a caller-managed transaction must not break
-    // the operation — but surface the loss to telemetry so a silently failing
-    // audit store stays visible to operators.
-    try {
-      // Reuse the structured schema so a silently failing audit store stays
-      // visible to the same filters operators already use (`event = "audit"`,
-      // `action`), with the failure itself recorded in metadata.
-      emitAuditEvent({
-        action: params.action,
-        actorType: params.actorType,
-        userId: params.userId,
-        actorPublicKey: params.actorPublicKey,
-        groupId: params.groupId,
-        entityType: params.entityType,
-        entityId: params.entityId,
-        outcome: "failure",
-        metadata: {
-          audit_write_failed: true,
-          reason: err instanceof Error ? err.message : "unknown error",
-        },
-      });
-    } catch {
-      // ignore — never throw into the request path
-    }
+// ─── Resilient best-effort writes (#1096) ───────────────────────────────────
+
+/**
+ * Upper bound on how long a best-effort audit write may hold its caller.
+ *
+ * Handlers and worker jobs `await` the best-effort helpers, so without a bound
+ * a hung connection or an exhausted pool would stall the request (or hold a
+ * worker's lease) for as long as the database takes to give up. Half the
+ * default request timeout leaves the audited operation room to answer.
+ */
+export const AUDIT_WRITE_TIMEOUT_MS = 5_000;
+
+/** Raised when a best-effort audit write outlives {@link AUDIT_WRITE_TIMEOUT_MS}. */
+export class AuditWriteTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`audit write timed out after ${timeoutMs}ms`);
+    this.name = "AuditWriteTimeoutError";
   }
+}
+
+/**
+ * Why a best-effort write failed, for operator filtering:
+ * - `timeout` — the write did not finish within the bound (it may still land);
+ * - `connection` — the database was unreachable or the pool was exhausted;
+ * - `error` — anything else (constraint, serialization, programming error).
+ */
+export type AuditWriteFailureKind = "timeout" | "connection" | "error";
+
+export interface AuditWriteFailure {
+  kind: AuditWriteFailureKind;
+  /** Prisma error code (`P1001`, `P2024`, …) when the driver supplied one. */
+  code?: string;
+  /** Short, single-line description of the failure. */
+  reason: string;
+}
+
+/**
+ * Prisma codes that mean "the database could not be reached", rather than
+ * "the database refused this row": can't reach server, timed out reaching it,
+ * operation timed out, server closed the connection, pool timeout.
+ */
+const CONNECTION_ERROR_CODES = new Set(["P1001", "P1002", "P1008", "P1017", "P2024"]);
+
+/** Error class names the Prisma client uses for connectivity failures. */
+const CONNECTION_ERROR_NAMES = new Set([
+  "PrismaClientInitializationError",
+  "PrismaClientRustPanicError",
+]);
+
+/** Node socket errors that mean the connection itself was lost. */
+const CONNECTION_ERRNO_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+]);
+
+const MAX_REASON_LENGTH = 300;
+
+/**
+ * Classify a failed audit write. Pure and total: any thrown value — an Error,
+ * a Prisma error, a string, `undefined` — yields a failure description.
+ */
+export function classifyAuditWriteError(err: unknown): AuditWriteFailure {
+  if (err instanceof AuditWriteTimeoutError) {
+    return { kind: "timeout", reason: err.message };
+  }
+
+  const name = err instanceof Error ? err.name : undefined;
+  const rawCode =
+    typeof err === "object" && err !== null && "code" in err
+      ? (err as { code?: unknown }).code
+      : undefined;
+  const code = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : undefined;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : "unknown error";
+  // Prisma messages span several lines (query, driver detail); one bounded
+  // line is enough to diagnose and keeps the log line a reasonable size.
+  const firstLine = message.split("\n").find((line) => line.trim() !== "") ?? message;
+  const reason = firstLine.trim().slice(0, MAX_REASON_LENGTH) || "unknown error";
+
+  const isConnection =
+    (code !== undefined && (CONNECTION_ERROR_CODES.has(code) || CONNECTION_ERRNO_CODES.has(code))) ||
+    (name !== undefined && CONNECTION_ERROR_NAMES.has(name));
+
+  return {
+    kind: isConnection ? "connection" : "error",
+    ...(code ? { code } : {}),
+    reason,
+  };
+}
+
+/** Race a write against the timeout, clearing the timer either way. */
+function withAuditTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new AuditWriteTimeoutError(timeoutMs)), timeoutMs);
+    // Never keep a draining process alive just to report a slow audit write.
+    timer.unref?.();
+  });
+  return Promise.race([work, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/**
+ * The record's metadata, sanitized and reduced to plain JSON for the fallback
+ * line. When the metadata is itself why the write failed (a cycle, a BigInt),
+ * the line still goes out, marked as carrying no metadata, rather than being
+ * dropped along with the row.
+ */
+function fallbackMetadata(metadata: Record<string, unknown> | undefined): unknown {
+  try {
+    const json = JSON.stringify(sanitizeAuditMetadata(metadata ?? {}));
+    return json === undefined ? {} : (JSON.parse(json) as unknown);
+  } catch {
+    return { unserializable: true };
+  }
+}
+
+/**
+ * Mirror a record whose durable write failed to the structured Pino audit
+ * stream, at `error` level, so the event is not lost: the line carries the
+ * actor, action, target, group and correlation id of the record, its
+ * (sanitized) metadata, and why the write failed. Never throws.
+ */
+function reportAuditWriteFailure(params: AuditParams, err: unknown): void {
+  try {
+    const failure = classifyAuditWriteError(err);
+    emitAuditEvent({
+      level: "error",
+      action: params.action,
+      actorType: params.actorType,
+      userId: params.userId,
+      actorPublicKey: params.actorPublicKey,
+      groupId: params.groupId,
+      entityType: params.entityType,
+      entityId: params.entityId,
+      correlationId: params.correlationId,
+      outcome: "failure",
+      metadata: {
+        audit_write_failed: true,
+        reason: failure.reason,
+        failureKind: failure.kind,
+        ...(failure.code ? { errorCode: failure.code } : {}),
+        // The outcome of the audited action itself, which `outcome` above no
+        // longer describes: that field now reports the lost write.
+        ...(params.outcome ? { auditedOutcome: params.outcome } : {}),
+        auditMetadata: fallbackMetadata(params.metadata),
+      },
+    });
+  } catch {
+    // ignore — never throw into the request path
+  }
+}
+
+export interface SafeAuditWriteOptions {
+  /** Override {@link AUDIT_WRITE_TIMEOUT_MS} for this write. */
+  timeoutMs?: number;
+}
+
+/**
+ * The error-handling wrapper behind every best-effort audit write (#1096).
+ *
+ * Builds the sanitized row, hands it to `write`, and bounds the write with a
+ * timeout. Whatever goes wrong — metadata that cannot be serialized, a
+ * synchronous throw, a rejected query, a dropped connection, a hung pool — is
+ * caught here and mirrored to the Pino audit stream instead. The returned
+ * promise always resolves: `true` when the row was written, `false` when it
+ * fell back to the log. It never rejects, so it is safe to await in request
+ * handlers and worker jobs, and safe to fire without awaiting.
+ *
+ * Transactional writes ({@link auditTx}) deliberately do not use this: they
+ * must fail, and roll back, with the mutation they document.
+ */
+export async function safeAuditWrite(
+  params: AuditParams,
+  write: (data: ReturnType<typeof auditData>) => Promise<unknown>,
+  options: SafeAuditWriteOptions = {}
+): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? AUDIT_WRITE_TIMEOUT_MS;
+  let data: ReturnType<typeof auditData>;
+  try {
+    data = auditData(params);
+    // Started synchronously, so a fire-and-forget caller has the write in
+    // flight by the time it returns; a synchronous throw lands in the catch.
+    const pending = write(data);
+    await withAuditTimeout(Promise.resolve(pending), timeoutMs);
+  } catch (err) {
+    reportAuditWriteFailure(params, err);
+    return false;
+  }
+  // Outside the try: the row is written, so a telemetry fault must not be
+  // reported as a lost write.
+  emitTelemetry(data);
+  return true;
+}
+
+/** Best-effort audit log write. Never throws into the request path. */
+export async function audit(
+  params: AuditParams,
+  options?: SafeAuditWriteOptions
+): Promise<void> {
+  // Swallowed — auditing outside a caller-managed transaction must not break
+  // the operation — but the loss is surfaced to the structured audit stream so
+  // a silently failing audit store stays visible to operators.
+  await safeAuditWrite(params, (data) => prisma.auditLog.create({ data }), options);
 }
 
 /**
@@ -232,9 +424,15 @@ export async function logActionTx(
  * already complete and the audit row only has to exist.
  */
 export function logAuditTrail(params: LogActionParams): void {
-  // `audit` never rejects (it catches and mirrors its own failure), so the
-  // floating promise cannot become an unhandled rejection.
-  void audit(toAuditParams(params));
+  // `audit` never rejects (safeAuditWrite catches and mirrors its own
+  // failure). The extra `.catch` and the try are belt and braces: a floating
+  // promise in a request or worker context must never become an unhandled
+  // rejection, which would crash the process under Node's default policy.
+  try {
+    audit(toAuditParams(params)).catch(() => undefined);
+  } catch {
+    // ignore — never throw into the request path
+  }
 }
 
 export interface GroupMemberAuditParams {

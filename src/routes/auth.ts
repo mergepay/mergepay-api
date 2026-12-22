@@ -87,7 +87,11 @@ export default async function authRoutes(app: FastifyInstance) {
       },
     },
     async (req) => {
-      const body = sep10VerifyRequestSchema.parse(req.body);
+      const parsed = sep10VerifyRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest("invalid_sep10_request", parsed.error.issues.map((issue) => issue.message).join("; "));
+      }
+      const body = parsed.data;
       const publicKey = await verifyChallenge(body.transaction);
 
       const user = await prisma.user.upsert({

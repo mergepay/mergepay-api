@@ -185,6 +185,7 @@ export function serializeTreasuryProposal(p: TreasuryProposalPayload): TreasuryP
     expiresAt: p.expiresAt ? iso(p.expiresAt) : null,
     actionable:
       p.status !== "expired" &&
+      p.status !== "rejected" &&
       !isProposalExpired({
         status: p.status,
         expiresAt: p.expiresAt ?? null,

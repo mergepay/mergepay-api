@@ -187,9 +187,13 @@ describe("sensitive routes carry the tighter per-route budget", () => {
     ["POST", "/api/v1/groups/:groupId/treasury/proposals", "treasuryPropose"],
     ["POST", "/api/v1/treasury/proposals/:id/signatures", "treasurySubmit"],
     ["POST", "/api/v1/groups/:groupId/treasury/proposals/:proposalId/sign", "treasurySubmit"],
+    // Rejection mutates a proposal's terminal state, so it shares the submit budget.
+    ["POST", "/api/v1/groups/:groupId/treasury/proposals/:proposalId/reject", "treasurySubmit"],
+    ["POST", "/api/v1/treasury/proposals/:id/reject", "treasurySubmit"],
     // Issue #657's collection-style aliases of the same two operations.
     ["POST", "/api/v1/treasury/propose", "treasuryPropose"],
     ["POST", "/api/v1/treasury/:id/sign", "treasurySubmit"],
+    ["POST", "/api/v1/treasury/:id/reject", "treasurySubmit"],
     // Issue #682 — deciding *who* may move group funds, as opposed to moving
     // it. Both routes read live account state from Horizon per call.
     ["POST", "/api/v1/groups/:id/treasury/enable", "treasuryConfig"],

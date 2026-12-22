@@ -300,7 +300,30 @@ export const TREASURY_PROPOSAL_STATUSES = [
   "confirmed",
   "failed",
   "expired",
+  "rejected",
 ] as const;
+
+/**
+ * Body for rejecting a treasury proposal.
+ *
+ * `reason` is optional but bounded and sanitized so an operator can explain
+ * the rejection without turning the audit trail into a free-form data dump.
+ * Strict so unexpected fields (such as key material) are rejected outright.
+ */
+export const treasuryProposalRejectSchema = z
+  .object({
+    reason: sanitizedTextField({
+      min: 1,
+      max: 500,
+      minMessage: "Rejection reason cannot be empty",
+      maxMessage: "Rejection reason must be 500 characters or fewer",
+    }).optional(),
+  })
+  .strict();
+
+export type TreasuryProposalRejectInput = z.infer<
+  typeof treasuryProposalRejectSchema
+>;
 
 export type TreasuryProposalStatus = (typeof TREASURY_PROPOSAL_STATUSES)[number];
 

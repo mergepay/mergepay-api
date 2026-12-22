@@ -27,6 +27,7 @@ import { requireAdmin, requireMembership } from "../services/access";
 import { treasurySignaturesService } from "../services/treasury-signatures";
 import {
   type TreasuryTxProposalCreateInput,
+  treasuryProposalRejectSchema,
   treasuryTxProposalCreateSchema,
   validateTreasuryTxProposalCreateRequest,
 } from "../validations/treasury";
@@ -163,6 +164,54 @@ export default async function treasurySignatureRoutes(app: FastifyInstance) {
         requiredWeight: result.requiredWeight,
         stellarTxHash: result.stellarTxHash,
       };
+    }
+  );
+
+  // -- POST /api/treasury/proposals/:id/reject ------------------------------
+  app.post(
+    "/treasury/proposals/:id/reject",
+    {
+      ...rateLimited("treasurySubmit"),
+      schema: {
+        tags: ["Treasury"],
+        summary: "Reject a treasury proposal with rate limiting",
+        description:
+          "Moves a pending treasury proposal to the terminal REJECTED state. Rate limited under treasurySubmit policy. Only a group admin may reject it.",
+        params: openApiIdParams(),
+        body: openApiBody(treasuryProposalRejectSchema, { enforce: false }),
+        response: {
+          ...openApiEnvelope("proposal"),
+          ...openApiErrorResponses(400, 401, 403, 404, 409, 429),
+        },
+      },
+    },
+    async (req) => {
+      const auth = requireUser(req);
+      const { id } = z.object({ id: z.string() }).parse(req.params);
+      const body = treasuryProposalRejectSchema.parse(req.body ?? {});
+
+      const existing = await prisma.treasuryTxProposal.findUnique({
+        where: { id },
+        select: { groupId: true },
+      });
+      if (!existing) throw Errors.notFound("Treasury proposal not found");
+      await requireAdmin(existing.groupId, auth.id);
+
+      await treasurySignaturesService.reject({
+        proposalId: id,
+        groupId: existing.groupId,
+        userId: auth.id,
+        actorPublicKey: auth.stellarPublicKey,
+        reason: body.reason ?? null,
+      });
+
+      const proposal = await prisma.treasuryTxProposal.findUnique({
+        where: { id },
+        include: { signatures: true },
+      });
+      if (!proposal) throw Errors.notFound("Treasury proposal not found");
+
+      return { proposal: serializeTreasuryTxProposal(proposal) };
     }
   );
 }

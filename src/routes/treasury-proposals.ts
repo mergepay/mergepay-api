@@ -19,6 +19,7 @@ import {
   type TreasuryMultisigProposalPayload,
   treasuryProposalGroupParamsSchema,
   treasuryProposalListQuerySchema,
+  treasuryProposalRejectSchema,
   treasuryProposalSignSchema,
   validateTreasuryMultisigProposalCreateRequest,
 } from "../validations/treasury";
@@ -197,6 +198,32 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
         status: result.status,
         stellarTxHash: result.stellarTxHash,
       };
+    }
+  );
+
+  // -- POST /groups/:groupId/treasury/proposals/:proposalId/reject ------------
+  app.post(
+    "/groups/:groupId/treasury/proposals/:proposalId/reject",
+    {
+      ...rateLimited("treasurySubmit"),
+      preHandler: requireGroupRole("admin", { param: "groupId" }),
+    },
+    async (req) => {
+      const auth = requireUser(req);
+      const { groupId, proposalId } = z
+        .object({ groupId: z.string(), proposalId: z.string() })
+        .parse(req.params);
+      const body = treasuryProposalRejectSchema.parse(req.body ?? {});
+
+      const proposal = await treasuryProposalsService.reject({
+        proposalId,
+        groupId,
+        userId: auth.id,
+        actorPublicKey: auth.stellarPublicKey,
+        reason: body.reason ?? null,
+      });
+
+      return { proposal: serializeTreasuryProposal(proposal) };
     }
   );
 

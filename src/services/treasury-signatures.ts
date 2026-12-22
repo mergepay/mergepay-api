@@ -69,7 +69,7 @@ import {
   assertTreasuryEnvelopePolicy,
   parseTreasuryXdr,
 } from "./treasury-stellar";
-import { auditMultisigActionTx } from "./audit";
+import { auditMultisigActionTx, logActionTx } from "./audit";
 import { verifyTreasuryProposalSignature } from "./treasury-signature-verification";
 import { verifyMultisigSignatures } from "./treasury-multisig-verification";
 import { AuditAction } from "./audit-actions";
@@ -79,6 +79,7 @@ export const STATUS = {
   ready: "READY",
   submitted: "SUBMITTED",
   failed: "FAILED",
+  rejected: "REJECTED",
 } as const;
 
 export interface CreateTxProposalParams {
@@ -257,6 +258,84 @@ export const treasurySignaturesService = {
   },
 
   /**
+   * Reject a pending transaction proposal.
+   *
+   * Only `PENDING_SIGNATURES` and `READY` proposals can be rejected; a
+   * submitted, failed, or already-rejected proposal is terminal. The status
+   * update and its audit row commit in one transaction, with the proposal's
+   * persisted group used to record the decision.
+   */
+  async reject(args: {
+    proposalId: string;
+    groupId: string;
+    userId: string;
+    actorPublicKey?: string | null;
+    reason?: string | null;
+  }) {
+    return prisma.$transaction(async (db) => {
+      const proposal = await db.treasuryTxProposal.findUnique({
+        where: { id: args.proposalId },
+      });
+      if (!proposal || proposal.groupId !== args.groupId) {
+        throw Errors.notFound("Treasury proposal not found");
+      }
+      if (proposal.status === STATUS.submitted) {
+        throw Errors.conflict(
+          "already_submitted",
+          "Proposal has already been submitted"
+        );
+      }
+      if (proposal.status === STATUS.failed) {
+        throw Errors.conflict(
+          "proposal_failed",
+          "Proposal is in a failed state and cannot be rejected"
+        );
+      }
+      if (proposal.status === STATUS.rejected) {
+        throw Errors.conflict(
+          "proposal_terminal_state",
+          "Proposal has already been rejected"
+        );
+      }
+      if (
+        proposal.status !== STATUS.pendingSignatures &&
+        proposal.status !== STATUS.ready
+      ) {
+        throw Errors.conflict(
+          "invalid_state_transition",
+          `Invalid treasury proposal transition from '${proposal.status}' to '${STATUS.rejected}'`
+        );
+      }
+
+      const reason = args.reason?.trim() ? args.reason.trim() : null;
+      const updated = await db.treasuryTxProposal.update({
+        where: { id: proposal.id },
+        data: {
+          status: STATUS.rejected,
+          failureReason: reason,
+        },
+      });
+      await logActionTx(db, {
+        actorId: args.userId,
+        actorPublicKey: args.actorPublicKey ?? null,
+        groupId: proposal.groupId,
+        action: AuditAction.TREASURY_TX_PROPOSAL_REJECTED,
+        resourceType: "treasury_tx_proposal",
+        resourceId: proposal.id,
+        outcome: "success",
+        metadata: {
+          txHash: proposal.txHash,
+          previousStatus: proposal.status,
+          newStatus: STATUS.rejected,
+          requiredWeight: proposal.requiredWeight,
+          ...(reason ? { reason } : {}),
+        },
+      });
+      return updated;
+    });
+  },
+
+  /**
    * Verify every new signature on a submitted envelope, persist it, and
    * submit to Horizon once the summed admin signer weight meets the source
    * account's live threshold.
@@ -298,6 +377,12 @@ export const treasurySignaturesService = {
           throw Errors.conflict(
             "proposal_failed",
             "Proposal is in a failed state and cannot accept signatures"
+          );
+        }
+        if (proposal.status === STATUS.rejected) {
+          throw Errors.conflict(
+            "proposal_rejected",
+            "Proposal has been rejected and cannot accept signatures"
           );
         }
 

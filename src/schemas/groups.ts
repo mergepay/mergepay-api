@@ -347,4 +347,6 @@ export type CreateGroupInput = z.infer<typeof createGroupSchema>;
 export type UpdateGroupInput = z.infer<typeof updateGroupSchema>;
 export type DirectInviteInput = z.infer<typeof directInviteSchema>;
 export type LegacyInviteInput = z.infer<typeof legacyInviteSchema>;
+export type MemberRoleInput = z.infer<typeof memberRoleSchema>;
+export type ChangeMemberRoleInput = z.infer<typeof changeMemberRoleSchema>;
 export type GroupRole = z.infer<typeof groupRoleSchema>;

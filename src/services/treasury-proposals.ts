@@ -417,19 +417,11 @@ export const treasuryProposalsService = {
           },
         });
 
-        if (!meetsThreshold) {
-          return {
-            status: STATUS.awaitingSignatures,
-            signatureCount: verified.length,
-            threshold: proposal.threshold,
-            stellarTxHash: null,
-          };
-        }
-
-        // Signature persistence, proposal status, and audit records must
-        // commit together. A failed audit write must roll back the mutation.
-        for (const pk of verified.slice(stored.length).map((s) => s.publicKey)) {
+        // Audit every newly accepted signature, including partial approvals
+        // that do not yet meet the threshold. Keep audit and mutation atomic.
+        for (const pk of verified.slice(stored.length).map((item) => item.publicKey)) {
           await auditTx(tx, {
+            userId: memberUserIds.get(pk) ?? null,
             groupId: proposal.groupId,
             action: AuditAction.TREASURY_PROPOSAL_SIGNED,
             entityType: "treasury_proposal",
@@ -440,6 +432,15 @@ export const treasuryProposalsService = {
               threshold: proposal.threshold,
             },
           });
+        }
+
+        if (!meetsThreshold) {
+          return {
+            status: STATUS.awaitingSignatures,
+            signatureCount: verified.length,
+            threshold: proposal.threshold,
+            stellarTxHash: null,
+          };
         }
 
         // Merge all verified signatures onto the base envelope, then submit.

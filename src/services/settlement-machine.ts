@@ -105,6 +105,9 @@ export async function applySettlementTransition(params: ApplySettlementTransitio
         fromUserId: true,
         expenseShareId: true,
         retryCount: true,
+        assetCode: true,
+        assetIssuer: true,
+        amount: true,
       },
     });
     if (!settlement) {
@@ -164,6 +167,19 @@ export async function applySettlementTransition(params: ApplySettlementTransitio
       select: { id: true, status: true, expenseShareId: true },
     });
 
+    // `extraData` carries the failure classification on a transition into
+    // `failed` (see settlement-failure.ts): both fields are already the
+    // sanitized, stable-vocabulary values persisted to the row itself, so
+    // folding them into the audit metadata exposes no new detail.
+    const failureCategory =
+      nextStatus === "failed" && typeof extraData?.failureCategory === "string"
+        ? extraData.failureCategory
+        : undefined;
+    const failureReason =
+      nextStatus === "failed" && typeof extraData?.failureReason === "string"
+        ? extraData.failureReason
+        : undefined;
+
     await logActionTx(client, {
       actorId: settlement.fromUserId,
       groupId: settlement.groupId,
@@ -175,11 +191,17 @@ export async function applySettlementTransition(params: ApplySettlementTransitio
       resourceType: "settlement",
       resourceId: settlementId,
       correlationId: correlationId ?? (source === "worker" ? `job_settlement_${settlementId}` : null),
+      outcome: nextStatus === "failed" ? "failure" : "success",
       metadata: {
         from: current,
         to: nextStatus,
         source,
         retryCount: settlement.retryCount,
+        assetCode: settlement.assetCode,
+        assetIssuer: settlement.assetIssuer,
+        amount: settlement.amount.toString(),
+        ...(failureCategory ? { failureCategory } : {}),
+        ...(failureReason ? { failureReason } : {}),
       },
     });
 

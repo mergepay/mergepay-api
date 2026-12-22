@@ -62,6 +62,13 @@ export const AuditAction = {
   // ── Settlements ─────────────────────────────────────────────────────
   SETTLEMENT_CREATED: "settlement.created",
   SETTLEMENT_INITIATED: "settlement.created",
+  SETTLEMENT_CREATE: "settlement.create",
+  SETTLEMENT_STATUS_CHANGED: "settlement.status_changed",
+  SETTLEMENT_VERIFICATION_FAILED: "settlement.verification_failed",
+  SETTLEMENT_COMPLETED: "settlement.completed",
+  SETTLEMENT_CONFIRM: "settlement.confirm",
+  SETTLEMENT_EXECUTE: "settlement.execute",
+  SETTLEMENT_EXECUTE_VALIDATION_FAILED: "settlement.execute.validation_failed",
   EXPENSE_CREATE: "expense.create",
   EXPENSE_UPDATE: "expense.update",
   EXPENSE_DELETE: "expense.delete",

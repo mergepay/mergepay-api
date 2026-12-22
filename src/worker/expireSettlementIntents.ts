@@ -8,7 +8,8 @@
 import type { Prisma } from "@prisma/client";
 import { config } from "../config";
 import { prisma } from "../db";
-import { auditTx } from "../services/audit";
+import { logActionTx } from "../services/audit";
+import { AuditAction } from "../services/audit-actions";
 
 export const SETTLEMENT_INTENT_EXPIRED_STATUS = "EXPIRED";
 export const SETTLEMENT_INTENT_PENDING_STATUS = "PENDING";
@@ -83,12 +84,12 @@ async function expireOneSettlement(
 
     if (count === 0) return false;
 
-    await auditTx(tx, {
-      userId: settlement.fromUserId,
+    await logActionTx(tx, {
+      actorId: settlement.fromUserId,
       actorType: "worker",
-      action: "settlement.failed",
-      entityType: "settlement",
-      entityId: settlement.id,
+      action: AuditAction.SETTLEMENT_FAILED,
+      resourceType: "settlement",
+      resourceId: settlement.id,
       correlationId: `job_expire_settlement_${settlement.id}`,
       outcome: "failure",
       metadata: {

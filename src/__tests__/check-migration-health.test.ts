@@ -106,7 +106,14 @@ describe("checkMigrationHealth — other offline-detectable states (#1216)", () 
   it("reports connection_error for an unreachable database, without crashing", () => {
     const connErr = Object.assign(new Error("P1001: Can't reach database server"), { status: 1 });
     const runner = runnerSequence(["", connErr]);
-    const result = checkMigrationHealth({ databaseUrl: DB_URL, execSyncFn: runner });
+    // Retries are covered in tests/scripts/migration-health-retry-1172.test.ts.
+    // Here the runner keeps throwing, so a retry would fail the validate step
+    // instead; turn retries off to check the single-attempt result.
+    const result = checkMigrationHealth({
+      databaseUrl: DB_URL,
+      execSyncFn: runner,
+      connectionRetries: 0,
+    });
     expect(result.healthy).toBe(false);
     expect(result.statusCode).toBe("connection_error");
   });

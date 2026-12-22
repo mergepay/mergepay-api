@@ -43,12 +43,13 @@ import {
   sep24DepositRequestSchema,
   sep24InitQuerySchema,
   sep24NoParamsSchema,
-  sep24TransactionQuerySchema,
+  sep24TransactionStatusQuerySchema,
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
   sep24DepositValidationMiddleware,
   sep24TransactionHistoryValidationMiddleware,
+  sep24TransactionStatusValidationMiddleware,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
 
@@ -210,17 +211,21 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.get(
     "/sep24/transaction",
     {
-      preHandler: [app.authenticate],
+      // Validated in a preHandler (#1099), after authentication and before the
+      // handler's database read, like the list route below.
+      preHandler: [app.authenticate, sep24TransactionStatusValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "Poll SEP-24 transaction status",
         description:
-          "Returns the SEP-24 transaction object for one deposit or withdrawal, including Mergepay's status timeline.",
-        // Documented but not compiler-enforced: the handler is the only
-        // validator, so a rejection arrives in the VALIDATION_ERROR envelope
-        // with `issues` naming the field.
-        querystring: openApiBody(sep24TransactionQuerySchema, { enforce: false }),
+          "Returns the SEP-24 transaction object for one deposit or withdrawal, including Mergepay's status timeline. " +
+          "Look the transaction up by `id`: the Mergepay session id or the anchor's transaction id. " +
+          "SEP-24's `stellar_transaction_id` and `external_transaction_id` locators are not supported and are rejected with a 400 naming them.",
+        // Documented but not compiler-enforced: Zod is the only validator, so a
+        // rejection arrives in the VALIDATION_ERROR envelope with `issues`
+        // naming the field.
+        querystring: openApiBody(sep24TransactionStatusQuerySchema, { enforce: false }),
         response: {
           200: sep24TransactionResponse,
         },
@@ -229,7 +234,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     async (req) => {
       const auth = requireUser(req);
       sep24NoParamsSchema.parse(req.params ?? {});
-      const { id } = sep24TransactionQuerySchema.parse(req.query ?? {});
+      const { id } = sep24TransactionStatusQuerySchema.parse(req.query ?? {});
 
       // Scoped to the caller, so another user's transaction is a 404 rather
       // than a 403: a status poll must not confirm that an id exists

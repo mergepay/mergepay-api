@@ -93,15 +93,39 @@ export const sep24OpaqueIdSchema = z
   .regex(/^[A-Za-z0-9_:.-]+$/, "id must be an opaque transaction identifier");
 
 /**
+ * A SEP-24 transaction locator Mergepay cannot answer (#1099).
+ *
+ * SEP-24 lets a wallet find a single transaction by `id`,
+ * `stellar_transaction_id` or `external_transaction_id`. An anchor session row
+ * stores neither the transfer's on-chain hash nor the anchor's off-chain
+ * reference, so a lookup by either of the last two could only ever 404. The
+ * keys are declared rather than left to `.strict()` so a SEP-24 client that
+ * sends one gets a 400 naming the key and telling it to poll with `id`. A bare
+ * "unrecognized key" would not say the key is valid SEP-24 that Mergepay does
+ * not support.
+ */
+function unsupportedSep24Locator(name: string) {
+  return z
+    .never({
+      invalid_type_error:
+        `${name} is not supported by Mergepay: poll with id ` +
+        "(the Mergepay session id or the anchor's transaction id)",
+    })
+    .optional()
+    .describe("A SEP-24 locator Mergepay does not support; poll with `id` instead.");
+}
+
+/**
  * Query parameters for SEP-24 transaction status polling
  * (`GET /api/sep24/transaction`).
  *
- * `id` is the only locator SEP-24 defines for a single transaction, and it is
- * required: an unqualified status poll has no answer. It is bounded and
- * pattern-checked because the value goes straight into a database lookup, and
- * it may be either Mergepay's own session id or the anchor's transaction id —
- * both are opaque identifiers of comparable shape, and a client that stored
- * one from an interactive start must be able to poll with it.
+ * `id` is the one SEP-24 locator Mergepay answers, and it is required: an
+ * unqualified status poll has no answer. It is bounded and pattern-checked
+ * because the value goes straight into a database lookup, and it may be either
+ * Mergepay's own session id or the anchor's transaction id. Both are opaque
+ * identifiers of comparable shape, and a client that stored one from an
+ * interactive start must be able to poll with it. SEP-24's other two locators
+ * are rejected by name; see `unsupportedSep24Locator`.
  *
  * `lang` is accepted for parity with the callback and initiation schemas; it
  * selects the localisation of the anchor's `message` and never reaches the
@@ -111,10 +135,17 @@ export const sep24TransactionQuerySchema = z
   .object({
     id: sep24OpaqueIdSchema,
     lang: sep24LangSchema.optional(),
+    stellar_transaction_id: unsupportedSep24Locator("stellar_transaction_id"),
+    external_transaction_id: unsupportedSep24Locator("external_transaction_id"),
   })
   .strict();
 
 export type Sep24TransactionQuery = z.infer<typeof sep24TransactionQuerySchema>;
+
+/** Canonical Zod schema for SEP-24 transaction status polling queries (#1099). */
+export const sep24TransactionStatusQuerySchema = sep24TransactionQuerySchema;
+
+export type Sep24TransactionStatusQuery = Sep24TransactionQuery;
 
 /**
  * Query parameters for SEP-24 transaction *list* polling

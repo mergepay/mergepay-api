@@ -38,6 +38,7 @@ export {
   parseSep24TransactionHistoryQuery,
   sep24TransactionHistoryQuerySchema,
   sep24TransactionQuerySchema,
+  sep24TransactionStatusQuerySchema,
   sep24TransactionsQuerySchema,
   sep24WithdrawalParamsSchema,
   sep24WithdrawalRequestBodySchema,
@@ -52,6 +53,7 @@ export {
   type Sep24SessionQuery,
   type Sep24TransactionHistoryQuery,
   type Sep24TransactionQuery,
+  type Sep24TransactionStatusQuery,
   type Sep24TransactionsQuery,
   type Sep24WithdrawalParams,
   type Sep24WithdrawalRequestBody,
@@ -74,6 +76,7 @@ import {
   sep24NoParamsSchema,
   sep24StellarTransactionHashSchema,
   sep24TransactionHistoryQuerySchema,
+  sep24TransactionStatusQuerySchema,
 } from "../validations/sep24";
 
 /**
@@ -145,6 +148,22 @@ export const validateSep24Withdraw = validateRequest({
 export const sep24TransactionHistoryValidationMiddleware = validateRequest({
   params: sep24NoParamsSchema,
   query: sep24TransactionHistoryQuerySchema,
+});
+
+/**
+ * Request validation middleware for SEP-24 transaction status polling
+ * (`GET /api/sep24/transaction`) (#1099).
+ *
+ * Rejects any path params (the route has none) and validates the query: a
+ * well-formed `id` and an optional `lang`. It runs after `app.authenticate` and
+ * before the handler reads the database, the same position the history
+ * middleware above has. SEP-24's `stellar_transaction_id` and
+ * `external_transaction_id` locators are rejected by name, because Mergepay
+ * stores neither value (see `sep24TransactionStatusQuerySchema`).
+ */
+export const sep24TransactionStatusValidationMiddleware = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24TransactionStatusQuerySchema,
 });
 
 /**

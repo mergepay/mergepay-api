@@ -16,8 +16,8 @@
 
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { treasuryProposalCreateSchema, treasuryProposalSignSchema, treasuryProposalParamsSchema, treasuryProposalSignParamsSchema } from "../validations/treasury";
 import { prisma } from "../db";
-import { mpMemoSchema, stellarAccountIdSchema } from "../lib/stellar-validation";
 import { rateLimited } from "../lib/rate-limit";
 import { config } from "../config";
 import { Errors } from "../errors";
@@ -39,17 +39,12 @@ import {
   takeForPage,
 } from "../lib/pagination";
 
-const createBodySchema = z.object({
-  destination: stellarAccountIdSchema,
-  amount: z.string().min(1),
-  assetCode: z.string().min(1),
-  assetIssuer: stellarAccountIdSchema.nullable().optional(),
-  memo: mpMemoSchema.optional(),
-});
-
-const signBodySchema = z.object({
-  signedXdr: z.string().min(1),
-});
+/** Convert Zod failures into the API's documented 400 response, not a 500. */
+function parseProposalInput<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> {
+  const result = schema.safeParse(input);
+  if (!result.success) throw Errors.badRequest("invalid_request", "Invalid treasury proposal request");
+  return result.data;
+}
 
 export default async function treasuryProposalRoutes(app: FastifyInstance) {
   app.addHook("preHandler", app.authenticate);
@@ -57,9 +52,9 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
   // -- POST /groups/:groupId/treasury/proposals -------------------------------
   app.post("/groups/:groupId/treasury/proposals", rateLimited("treasuryPropose"), async (req) => {
     const auth = requireUser(req);
-    const { groupId } = z.object({ groupId: z.string() }).parse(req.params);
+    const { groupId } = parseProposalInput(treasuryProposalParamsSchema, req.params);
+    const body = parseProposalInput(treasuryProposalCreateSchema, req.body);
     await requireAdmin(groupId, auth.id);
-    const body = createBodySchema.parse(req.body);
 
     if (!isPositive(body.amount)) {
       throw Errors.badRequest("invalid_amount", "Amount must be positive");
@@ -132,15 +127,13 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
     rateLimited("treasurySubmit"),
     async (req) => {
       const auth = requireUser(req);
-      const { groupId, proposalId } = z
-        .object({ groupId: z.string(), proposalId: z.string() })
-        .parse(req.params);
+      const { groupId, proposalId } = parseProposalInput(treasuryProposalSignParamsSchema, req.params);
       await requireMembership(groupId, auth.id);
       // The service enforces the persisted proposal/group relationship. Keep
       // authorization based on the authenticated member and requested group,
       // without performing a second resource lookup that changes legacy error
       // behavior for proposal-state validation.
-      const body = signBodySchema.parse(req.body);
+      const body = parseProposalInput(treasuryProposalSignSchema, req.body);
 
       // Load group members to constrain which signers are accepted.
       const members = await prisma.groupMember.findMany({

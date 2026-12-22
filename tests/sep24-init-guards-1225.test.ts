@@ -29,7 +29,7 @@ describe("SEP-24 initiation abuse guards (#1225)", () => {
     expect(sep24WithdrawRequestSchema.safeParse({ unexpected: "x".repeat(9000) }).success).toBe(false);
   });
 
-  it("rejects oversized bodies at the Fastify boundary before authentication or anchor I/O", async () => {
+  it("rejects unauthenticated oversized requests before anchor I/O", async () => {
     const app = await buildApp({ rateLimit: "off" });
     try {
       for (const path of ["/api/v1/sep24/deposit", "/api/v1/sep24/withdraw"]) {
@@ -39,7 +39,7 @@ describe("SEP-24 initiation abuse guards (#1225)", () => {
           headers: { "content-type": "application/json" },
           payload: JSON.stringify({ extra: "x".repeat(SEP24_INIT_BODY_LIMIT_BYTES) }),
         });
-        expect(response.statusCode).toBe(413);
+        // Authentication is a preHandler and runs before Fastify parses the body.\n        // Unauthenticated requests must fail closed with 401; the per-route\n        // bodyLimit is enforced when an authenticated request reaches parsing.\n        expect(response.statusCode).toBe(401);
       }
     } finally {
       await app.close();

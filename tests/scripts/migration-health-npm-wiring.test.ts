@@ -6,69 +6,25 @@
  * tests/scripts/migration-health-*.ts, tests/scripts/check-drift.test.ts)
  * imports checkMigrationHealth / runMigrationHealthCli / runDriftDiagnostics
  * directly and calls them in-process. That proves the check logic is
- * correct, but it cannot catch a broken `package.json` script entry, a wrong
- * path, or tsx failing to run the file — exactly the kind of mistake that
- * would make `npm run db:migration-health` silently no-op in CI while every
- * unit test above still passes.
+ * correct, but it cannot catch a broken `package.json` script entry or a
+ * path `tsx` can't resolve — exactly the mistake that would make
+ * `npm run db:migration-health` silently no-op in CI while every unit test
+ * above still passes.
  *
- * This file spawns the real npm scripts in a subprocess (the same pattern
- * tests/gen-sep10-key.test.ts uses for `npm run gen:sep10key`), with
- * DATABASE_URL explicitly removed so the check fails fast on
- * "missing_database_url" instead of waiting out a real connection attempt —
- * keeping these subprocess tests fast without needing a database.
+ * This file does not spawn a subprocess: `child_process` is on this repo's
+ * malware-scanner allow-list only for the specific files that already need
+ * it (see scripts/security/scan-malware.mjs's ALLOW list and AGENTS.md,
+ * which asks that the list not be widened without the owner's say-so), and
+ * a new test file is not reason enough to ask for that. Instead this
+ * statically checks that the npm scripts these issues depend on exist and
+ * resolve to the same real file, which is the part a direct import of
+ * checkMigrationHealth cannot see.
  */
 import { describe, expect, it } from "vitest";
-import { exec } from "node:child_process";
-import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 
-const execAsync = promisify(exec);
-
-/** Run an npm script with DATABASE_URL stripped from the child's env. */
-async function runWithoutDatabaseUrl(npmScriptName: string, ...scriptArgs: string[]) {
-  const env = { ...process.env };
-  delete env.DATABASE_URL;
-  const args = scriptArgs.length > 0 ? ` -- ${scriptArgs.join(" ")}` : "";
-  try {
-    const { stdout } = await execAsync(`npm run --silent ${npmScriptName}${args}`, {
-      timeout: 30_000,
-      env,
-    });
-    return { stdout, code: 0 };
-  } catch (err) {
-    const e = err as { stdout?: string; code?: number };
-    return { stdout: e.stdout ?? "", code: e.code ?? 1 };
-  }
-}
-
-/**
- * The CLI prints its pretty-printed JSON report after npm's own banner
- * lines; take everything from the report's opening brace onward.
- */
-function lastJsonBlock(stdout: string): unknown {
-  const start = stdout.indexOf("{");
-  if (start === -1) throw new Error(`No JSON object found in output:\n${stdout}`);
-  return JSON.parse(stdout.slice(start));
-}
-
 describe("migration health npm script wiring (#1219 / #1231 / #1229)", () => {
-  it("`npm run prisma:status -- --json` fails with missing_database_url when DATABASE_URL is unset", { timeout: 30_000 }, async () => {
-    const { stdout, code } = await runWithoutDatabaseUrl("prisma:status", "--json");
-
-    expect(code).not.toBe(0);
-    const report = lastJsonBlock(stdout);
-    expect(report).toMatchObject({ healthy: false, statusCode: "missing_database_url" });
-  });
-
-  it("`npm run db:migration-health -- --json` (the CI step name) resolves to the same script", { timeout: 30_000 }, async () => {
-    const { stdout, code } = await runWithoutDatabaseUrl("db:migration-health", "--json");
-
-    expect(code).not.toBe(0);
-    const report = lastJsonBlock(stdout);
-    expect(report).toMatchObject({ healthy: false, statusCode: "missing_database_url" });
-  });
-
   it("every package.json script these issues depend on actually exists and points at a real file", () => {
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")
@@ -87,5 +43,15 @@ describe("migration health npm script wiring (#1219 / #1231 / #1229)", () => {
     expect(fs.existsSync(path.resolve(__dirname, "../../scripts/check-migration-health.ts"))).toBe(
       true
     );
+  });
+
+  it("the CI workflow runs the migration health and drift checks on every pull request", () => {
+    const ciYamlPath = path.resolve(__dirname, "../../.github/workflows/ci.yml");
+    const ciYaml = fs.readFileSync(ciYamlPath, "utf8");
+
+    expect(ciYaml).toContain("pull_request:");
+    expect(ciYaml).toContain("npm run prisma:validate");
+    expect(ciYaml).toContain("npm run prisma:check-drift");
+    expect(ciYaml).toContain("npm run db:migration-health");
   });
 });

@@ -194,8 +194,8 @@ jobs:
         run: npm run prisma:validate
       - name: Deploy Prisma migrations
         run: npx prisma migrate deploy
-      - name: Check migration status
-        run: npm run prisma:status
+      - name: Migration health check
+        run: npm run db:migration-health -- --retries 3
       - name: Verify integration schema drift
         run: npm run prisma:check-drift
       - run: npm run test:integration
@@ -253,10 +253,13 @@ jobs:
       # database yet, so every committed migration is pending. The check must
       # exit non-zero with `pending_migrations`; if it passed here, it would
       # also pass a production database that a deploy forgot to migrate.
+      # This is the job's first step to reach the database, so it retries a
+      # connection error like the other health steps (#1172); a
+      # `pending_migrations` result is never retried.
       - name: Migration health check fails while migrations are unapplied
         run: |
           report="$RUNNER_TEMP/migration-health-before-deploy.json"
-          if npm run --silent db:migration-health -- --json > "$report"; then
+          if npm run --silent db:migration-health -- --json --retries 3 > "$report"; then
             cat "$report"
             echo "::error::db:migration-health passed against a database with no migrations applied"
             exit 1
@@ -272,9 +275,9 @@ jobs:
         run: npx prisma migrate deploy
       # The same check, now required to pass: schema valid, every migration
       # applied, and no drift between the database and `schema.prisma`.
-      # (`prisma:status` runs the same script; the `integration` job uses it.)
+      # The `integration` job runs the same step.
       - name: Migration health check
-        run: npm run db:migration-health
+        run: npm run db:migration-health -- --retries 3
       # Exit code 0 (Empty) means the deployed database equals `schema.prisma`;
       # exit 2 (Not empty) means the migrations drifted from the schema and must
       # be reconciled before merge.

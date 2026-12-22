@@ -97,7 +97,10 @@ describe("SEP-10 challenge / verify", () => {
     const client = Keypair.random();
     const { transaction } = buildChallenge(client.publicKey());
     // Not signed by the client at all.
-    await expect(verifyChallenge(transaction)).rejects.toBeTruthy();
+    await expect(verifyChallenge(transaction)).rejects.toMatchObject({
+      code: "INVALID_SIGNATURE",
+      status: 401,
+    });
   });
 
   it("rejects a challenge signed by a different account than the one it names (wrong-client)", async () => {
@@ -107,10 +110,13 @@ describe("SEP-10 challenge / verify", () => {
 
     const tx = new Transaction(transaction, networkPassphrase);
     tx.sign(impostor); // signed, but not by the account the challenge was issued to
-    await expect(verifyChallenge(tx.toXDR())).rejects.toBeTruthy();
+    await expect(verifyChallenge(tx.toXDR())).rejects.toMatchObject({
+      code: "INVALID_SIGNATURE",
+      status: 401,
+    });
   });
 
-  it("rejects an expired challenge", async () => {
+  it("rejects an expired challenge with a precise CHALLENGE_EXPIRED error (#1168)", async () => {
     vi.useFakeTimers();
     const client = Keypair.random();
     const { transaction, networkPassphrase } = buildChallenge(client.publicKey());
@@ -121,7 +127,10 @@ describe("SEP-10 challenge / verify", () => {
     // Past the challenge's validity window (5 minutes).
     vi.advanceTimersByTime(6 * 60 * 1000);
 
-    await expect(verifyChallenge(signedXdr)).rejects.toBeTruthy();
+    await expect(verifyChallenge(signedXdr)).rejects.toMatchObject({
+      code: "CHALLENGE_EXPIRED",
+      status: 401,
+    });
   });
 
   it("rejects a challenge whose validity window has not opened yet", async () => {

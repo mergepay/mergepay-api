@@ -18,9 +18,9 @@ Fails fast if `prisma/schema.prisma` has syntactic errors, missing relations, or
 
 ### 2. Unapplied Migrations Must Fail the Health Check (`migration` job, #1166)
 ```bash
-npm run --silent db:migration-health -- --json
+npm run --silent db:migration-health -- --json --retries 3
 ```
-Runs against the `migration` job's fresh database before any migration is applied, so every committed migration is pending. The step passes only if the check exits non-zero **and** reports `"statusCode": "pending_migrations"`. This shows that the gate catches a database that is behind. A check that passed here would also pass a production database that a deploy forgot to migrate.
+Runs against the `migration` job's fresh database before any migration is applied, so every committed migration is pending. The step passes only if the check exits non-zero **and** reports `"statusCode": "pending_migrations"`. This shows that the gate catches a database that is behind. A check that passed here would also pass a production database that a deploy forgot to migrate. It is the job's first step to reach the database, so `--retries 3` retries a `connection_error` (#1172); `pending_migrations` is never retried.
 
 ### 3. Migration Deployment
 ```bash
@@ -30,10 +30,9 @@ Applies all pending migrations in order against the test database.
 
 ### 4. Migration Health Check
 ```bash
-npm run db:migration-health   # migration job
-npm run prisma:status         # integration job (same script)
+npm run db:migration-health -- --retries 3   # migration and integration jobs
 ```
-Verifies that all migrations in `prisma/migrations` are applied and up-to-date. Both npm scripts run `scripts/check-migration-health.ts`, which also performs the automated drift check below and emits one structured report. In the `migration` job this is the step that must now pass, after step 2 required it to fail.
+Verifies that all migrations in `prisma/migrations` are applied and up-to-date. `scripts/check-migration-health.ts` (also run by `npm run prisma:status`) performs the automated drift check below as well and emits one structured report. `--retries 3` retries a transient `connection_error` with a short backoff; every other failure is reported on the first attempt (#1172). In the `migration` job this is the step that must now pass, after step 2 required it to fail.
 
 ### 5. Schema Drift Detection
 ```bash

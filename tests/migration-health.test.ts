@@ -196,6 +196,10 @@ function runState(state: StateCase, args: string[]) {
     databaseUrl: state.databaseUrl ?? DB_URL,
     execSyncFn: prisma.runner,
     migrationsDir: (state.migrations ?? validMigrations)(),
+    // One attempt per state: the fake runner answers every attempt the same
+    // way, and retrying a connection error is covered by
+    // tests/scripts/migration-health-retry-1172.test.ts.
+    connectionRetries: 0,
   });
   return { returned, exit, output: output.join("\n"), ran: prisma.ran };
 }

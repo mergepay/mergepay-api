@@ -109,9 +109,11 @@ describe("Prisma Schema Drift Diagnostics (#913 / #878)", () => {
       // Verify build-test job runs prisma validation
       expect(ciYaml).toContain("npm run prisma:validate");
 
-      // Verify integration job checks migration status and drift
+      // Verify integration job checks migration status and drift (#1172: the
+      // migration health check now runs via the dedicated npm script, which
+      // wraps the same underlying check as prisma:status with retries).
       expect(ciYaml).toContain("prisma:check-drift");
-      expect(ciYaml).toContain("prisma:status");
+      expect(ciYaml).toContain("db:migration-health");
 
       // Verify migration job applies and asserts zero drift
       expect(ciYaml).toContain("Assert schema and migrations do not drift");

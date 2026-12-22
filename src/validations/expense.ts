@@ -99,6 +99,31 @@ export const createExpenseSchema = z
       });
     }
 
+    // A share may only carry the allocation field its split type reads
+    // (#1095). The settlement engine ignores the others, so an `amount` on an
+    // equal split or a `percent` on a custom one would be silently dropped —
+    // and the client would be shown a split the ledger never recorded.
+    const allowedField: Record<SplitType, "amount" | "percent" | null> = {
+      equal: null,
+      custom: "amount",
+      percentage: "percent",
+    };
+    const allowed = allowedField[val.splitType];
+    val.shares.forEach((share, i) => {
+      for (const field of ["amount", "percent"] as const) {
+        if (share[field] !== undefined && field !== allowed) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              allowed === null
+                ? `An equal split divides the amount evenly; share for "${share.userId}" must not include ${field === "amount" ? "an amount" : "a percent"}`
+                : `A ${val.splitType} split uses "${allowed}"; share for "${share.userId}" must not include "${field}"`,
+            path: ["shares", i, field],
+          });
+        }
+      }
+    });
+
     if (val.splitType === "custom") {
       // Every share must carry an amount.
       if (!val.shares.every((s) => typeof s.amount === "string" && s.amount !== "")) {

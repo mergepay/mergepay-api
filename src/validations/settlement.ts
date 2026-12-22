@@ -105,6 +105,17 @@ export const settleExpensePayloadSchema = z
   });
 
 /**
+ * The request-body form of {@link settleExpensePayloadSchema} for
+ * `validateRequest`. Every field of that body is optional, so a request with
+ * no body at all means "use the defaults" and is read as `{}` — exactly what
+ * the handler did when it parsed `req.body ?? {}` itself.
+ */
+export const settleExpenseBodySchema = z.preprocess(
+  (value) => (value === undefined || value === null ? {} : value),
+  settleExpensePayloadSchema
+);
+
+/**
  * Body of `POST /groups/:id/settlements` — a freeform settle-up against the
  * group's net balance. The amount is the value that will move on-chain, so it
  * is validated here rather than left to the balance check.
@@ -204,3 +215,5 @@ export type SettleExpensePayload = z.infer<typeof settleExpensePayloadSchema>;
 export type FreeformSettlementPayload = z.infer<
   typeof freeformSettlementPayloadSchema
 >;
+export type SettlementConfirmPayload = z.infer<typeof settlementConfirmPayloadSchema>;
+export type SettlementExecutePayload = z.infer<typeof settlementExecutePayloadSchema>;

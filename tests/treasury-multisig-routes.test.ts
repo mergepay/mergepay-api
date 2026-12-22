@@ -520,7 +520,7 @@ describe("POST /treasury/:id/sign", () => {
     expect(state.submittedXdrs).toHaveLength(1);
     expect(auditActions()).toEqual(
       expect.arrayContaining([
-        "treasury.tx_proposal.signature_added",
+        "treasury.tx_proposal.signed",
         "treasury.tx_proposal.ready",
         "treasury.tx_proposal.submitted",
       ])
@@ -580,7 +580,7 @@ describe("POST /treasury/:id/sign", () => {
     expect(res.json().requiredWeight).toBe(3);
     expect(res.json().stellarTxHash).toBeNull();
     expect(state.submittedXdrs).toHaveLength(0);
-    expect(auditActions()).toEqual(["treasury.tx_proposal.signature_added"]);
+    expect(auditActions()).toEqual(["treasury.tx_proposal.signed"]);
   });
 
   it("refuses a submission that carries key material instead of only a signed envelope", async () => {

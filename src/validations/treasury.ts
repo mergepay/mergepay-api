@@ -420,7 +420,10 @@ export type TreasuryHistoryQuery = z.infer<typeof treasuryHistoryQuerySchema>;
 export const treasuryProposalParamsSchema = z.object({
   groupId: z.string().min(1, "Group ID is required").max(64),
   proposalId: z.string().min(1, "Proposal ID is required").max(64),
-});
+}).strict();
+
+/** Group-scoped signing route parameters. */
+export const treasuryProposalSignParamsSchema = treasuryProposalParamsSchema;
 
 /**
  * Payload for creating a treasury payment proposal. The destination is a
@@ -438,6 +441,7 @@ export const treasuryProposalCreateSchema = z
     assetIssuer: z.string().nullable().optional(),
     memo: mpMemoSchema.optional(),
   })
+  .strict()
   .superRefine((val, ctx) => {
     refineStellarAsset(ctx, val.assetCode, val.assetIssuer);
   });
@@ -457,7 +461,7 @@ export const treasuryProposalSignSchema = z.object({
     .string()
     .min(1, "Signed XDR is required")
     .max(100_000, "Signed XDR is too large"),
-});
+}).strict();
 
 export type TreasuryProposalSignInput = z.infer<
   typeof treasuryProposalSignSchema

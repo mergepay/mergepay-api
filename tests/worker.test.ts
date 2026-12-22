@@ -58,12 +58,17 @@ const h = vi.hoisted(() => {
     findFirst: vi.fn(),
     create: vi.fn(),
   };
+  // Only findMany is needed: startWorker runs a full cycle, which now also
+  // includes processPendingTreasuryMultisig (#1176); an empty result keeps
+  // that task a no-op for tests that otherwise have nothing to do with it.
+  const treasuryProposal = { findMany: vi.fn(async () => []) };
   const prisma: any = {
     settlement,
     anchorSession,
     expenseShare,
     auditLog,
     statusHistory,
+    treasuryProposal,
     $executeRaw: vi.fn(async () => 1),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)

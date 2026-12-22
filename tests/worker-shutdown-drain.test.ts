@@ -34,6 +34,9 @@ vi.mock("../src/db", () => ({
     settlement: h.settlement,
     anchorSession: h.anchorSession,
     groupInvite: h.groupInvite,
+    // A full cycle now also runs processPendingTreasuryMultisig (#1176);
+    // an empty result keeps it a no-op for this drain-focused suite.
+    treasuryProposal: { findMany: vi.fn(async () => []) },
     $executeRaw: vi.fn(async () => 1),
     $transaction: vi.fn(async (arg: any) =>
       typeof arg === "function" ? arg({ settlement: h.settlement, anchorSession: h.anchorSession }) : Promise.all(arg)

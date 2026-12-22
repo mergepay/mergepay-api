@@ -248,12 +248,33 @@ jobs:
       # a missing relation, an invalid field type — before any database is touched.
       - name: Validate schema
         run: npm run prisma:validate
+      # Issue #1166: prove the migration health check fails a database that is
+      # behind. Nothing has been applied to the fresh `mergepay_migration`
+      # database yet, so every committed migration is pending. The check must
+      # exit non-zero with `pending_migrations`; if it passed here, it would
+      # also pass a production database that a deploy forgot to migrate.
+      - name: Migration health check fails while migrations are unapplied
+        run: |
+          report="$RUNNER_TEMP/migration-health-before-deploy.json"
+          if npm run --silent db:migration-health -- --json > "$report"; then
+            cat "$report"
+            echo "::error::db:migration-health passed against a database with no migrations applied"
+            exit 1
+          fi
+          cat "$report"
+          if ! grep -q '"statusCode": "pending_migrations"' "$report"; then
+            echo "::error::db:migration-health failed, but did not report pending_migrations"
+            exit 1
+          fi
       # Applies every migration in order to the empty `mergepay_migration`
       # database. A non-zero exit here means the history cannot be deployed.
       - name: Apply all migrations
         run: npx prisma migrate deploy
-      - name: Confirm migration status
-        run: npm run prisma:status
+      # The same check, now required to pass: schema valid, every migration
+      # applied, and no drift between the database and `schema.prisma`.
+      # (`prisma:status` runs the same script; the `integration` job uses it.)
+      - name: Migration health check
+        run: npm run db:migration-health
       # Exit code 0 (Empty) means the deployed database equals `schema.prisma`;
       # exit 2 (Not empty) means the migrations drifted from the schema and must
       # be reconciled before merge.

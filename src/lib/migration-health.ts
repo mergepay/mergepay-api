@@ -455,11 +455,11 @@ function checkMigrationHealthOnce(options?: {
       }
 
       const status = exitStatus(driftError);
-      if (status !== undefined && status !== 2) {
+      if (status !== 2) {
         diagnostics.push(
           `❌ Drift check could not complete: \`prisma migrate diff\` exited with code ${status}`
         );
-        const errorPreview = extractDriftSql(driftOutput, dbUrl);
+        const errorPreview = extractValidationDiagnostics(driftOutput, dbUrl);
         for (const line of errorPreview) {
           diagnostics.push(`     ${line}`);
         }
@@ -473,7 +473,7 @@ function checkMigrationHealthOnce(options?: {
         };
       }
 
-      diagnostics.push("❌ Schema drift detected between the database and prisma/schema.prisma");
+      diagnostics.push("❌ Schema drift detected between the database and prisma/schema.prisma (Prisma diff exit code 2)");
       const driftLines = summarizeDriftDiagnostics(driftOutput, dbUrl);
       if (driftLines.length > 0) {
         diagnostics.push("ℹ️ Differing schema statements (redacted):");

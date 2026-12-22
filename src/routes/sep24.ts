@@ -45,10 +45,8 @@ import {
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
-  sep24DepositAssetGuard,
   sep24DepositValidationMiddleware,
   sep24TransactionHistoryValidationMiddleware,
-  sep24WithdrawAssetGuard,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
 

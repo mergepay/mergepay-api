@@ -1,7 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
+  calculateSimplifiedDebts,
   computeShares,
   computeNetBalances,
+  isSettlementEngineError,
+  SettlementEngineError,
+  SETTLEMENT_ENGINE_ERROR_CODES,
   suggestSettlements,
   isAllSettled,
   type BalanceShareRow,
@@ -10,6 +14,35 @@ import {
   type Suggestion,
 } from "../src/services/settlement";
 import { toStroops } from "../src/services/money";
+
+describe("isSettlementEngineError", () => {
+  it("recognizes a SettlementEngineError instance", () => {
+    const error = new SettlementEngineError(
+      SETTLEMENT_ENGINE_ERROR_CODES.INVALID_SPLIT_AMOUNT,
+      "bad amount"
+    );
+    expect(isSettlementEngineError(error)).toBe(true);
+    expect(error.code).toBe(SETTLEMENT_ENGINE_ERROR_CODES.INVALID_SPLIT_AMOUNT);
+  });
+
+  it("rejects an ordinary error and a non-error value", () => {
+    expect(isSettlementEngineError(new Error("plain"))).toBe(false);
+    expect(isSettlementEngineError("not an error")).toBe(false);
+    expect(isSettlementEngineError(undefined)).toBe(false);
+  });
+});
+
+describe("calculateSimplifiedDebts", () => {
+  it("is the public name for suggestSettlements and agrees with it exactly", () => {
+    const balances: NetBalance[] = [
+      { userId: "a", net: "-10" },
+      { userId: "b", net: "10" },
+    ];
+    expect(calculateSimplifiedDebts(balances)).toEqual(
+      suggestSettlements(balances)
+    );
+  });
+});
 
 describe("computeShares", () => {
   it("splits equally and absorbs the remainder on the first share", () => {

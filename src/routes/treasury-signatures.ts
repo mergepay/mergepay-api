@@ -31,12 +31,15 @@ import {
   treasuryTxProposalCreateSchema,
   validateTreasuryTxProposalCreateRequest,
 } from "../validations/treasury";
+// Shared with every other signed-envelope route (issue #1171): rejects a
+// malformed, non-canonical-base64, or unparseable XDR with a 400 before the
+// signature ever reaches cryptographic verification, instead of the bare
+// `z.string().min(1)` this route previously checked the body with.
+import { signedXdrRequestSchema } from "../validations/stellar-transaction";
 import { serializeTreasuryTxProposal } from "../serializers";
 import { openApiBody, openApiIdParams, openApiEnvelope, openApiErrorResponses } from "../lib/openapi";
 
-const signatureBodySchema = z.object({
-  signedXdr: z.string().min(1),
-});
+const signatureBodySchema = signedXdrRequestSchema;
 
 export default async function treasurySignatureRoutes(app: FastifyInstance) {
   app.addHook("preHandler", app.authenticate);
@@ -127,7 +130,6 @@ export default async function treasurySignatureRoutes(app: FastifyInstance) {
     async (req) => {
       const auth = requireUser(req);
       const { id } = z.object({ id: z.string() }).parse(req.params);
-      const body = signatureBodySchema.parse(req.body);
 
       const existing = await prisma.treasuryTxProposal.findUnique({
         where: { id },
@@ -135,6 +137,12 @@ export default async function treasurySignatureRoutes(app: FastifyInstance) {
       });
       if (!existing) throw Errors.notFound("Treasury proposal not found");
       await requireAdmin(existing.groupId, auth.id);
+
+      // Body shape is validated only once the caller is known to be an
+      // admin of this proposal's group: a non-admin gets 403 regardless of
+      // what they posted, rather than a 400 that leaks the XDR schema to
+      // someone who was never going to be allowed to sign anyway.
+      const body = signatureBodySchema.parse(req.body);
 
       const result = await treasurySignaturesService.submitSignature({
         proposalId: id,

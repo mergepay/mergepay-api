@@ -83,6 +83,7 @@ import {
   type SettlementReconciliationOutcome,
 } from "../services/settlement-reconciliation";
 import { reconcileAllTreasuryBalances } from "../services/treasuryService";
+import { processPendingTreasuryMultisig } from "./processPendingTreasuryMultisig";
 import { startReconciliation } from "./reconciliation";
 import { cleanupChallenges } from "./tasks/cleanup-challenges";
 import { syncPendingTransactionStatuses } from "./tasks/tx-status-sync";
@@ -1825,6 +1826,16 @@ export async function runWorkerCycle(): Promise<void> {
       // intents someone may have submitted from their own wallet (issue #355).
       runCycleTask("syncPendingTransactionStatuses", syncPendingTransactionStatuses),
       runCycleTask("reconcileAllTreasuryBalances", reconcileAllTreasuryBalances),
+      // Broadcasts treasury multisig proposals that already met their
+      // signature threshold (#895). Built and unit-tested alongside the
+      // retry/dead-letter handler it uses, but never registered in the
+      // cycle: a ready proposal sat in the database until something else
+      // happened to poke it. runCycleTask gives it the same bounded,
+      // jittered retry on top of its own per-broadcast retry policy, and the
+      // same dead-letter trail as every other cycle task.
+      runCycleTask("processPendingTreasuryMultisig", () =>
+        processPendingTreasuryMultisig({ sleep: delayFn })
+      ),
       runCycleTask("expireInvites", expireInvites),
       runCycleTask("deliverPendingWebhooks", deliverPendingWebhooks),
       runCycleTask("expireStaleTreasuryProposals", expireStaleTreasuryProposals),

@@ -831,6 +831,41 @@ describe("calculateGroupExpenseBreakdown — invalid data", () => {
     );
   });
 
+  it("rejects a non-array expenses argument", () => {
+    expectCode(
+      () => calculateGroupExpenseBreakdown("not-an-array" as never),
+      EXPENSE_CALCULATION_ERROR_CODES.INVALID_PARTICIPANTS
+    );
+  });
+
+  it("rejects a share with a missing or blank userId", () => {
+    expectCode(
+      () =>
+        calculateGroupExpenseBreakdown([
+          {
+            payerUserId: "alice",
+            amount: "10",
+            ...XLM,
+            shares: [{ userId: "   ", shareAmount: "10" }],
+          },
+        ]),
+      EXPENSE_CALCULATION_ERROR_CODES.INVALID_PARTICIPANTS
+    );
+
+    expectCode(
+      () =>
+        calculateGroupExpenseBreakdown([
+          {
+            payerUserId: "alice",
+            amount: "10",
+            ...XLM,
+            shares: [{ shareAmount: "10" } as never],
+          },
+        ]),
+      EXPENSE_CALCULATION_ERROR_CODES.INVALID_PARTICIPANTS
+    );
+  });
+
   it("rejects an expense with no shares", () => {
     expectCode(
       () =>

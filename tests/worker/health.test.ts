@@ -41,6 +41,7 @@ const h = vi.hoisted(() => ({
       updateMany: vi.fn(async () => ({ count: 0 })),
     },
     withdrawal: { findMany: vi.fn(async () => []) },
+    treasuryProposal: { findMany: vi.fn(async () => []) },
     invite: { deleteMany: vi.fn(async () => ({ count: 0 })) },
     // The durable dead-letter record (#667): `audit()` writes here.
     auditLog: { create: vi.fn(async () => ({ id: "audit_1" })) },
@@ -395,6 +396,40 @@ describe("runWorkerCycle — task retries, dead-lettering, and heartbeat (#708)"
 
     expect(getWorkerHealth().lastCycleOutcome).toBe("failed");
     expect(getWorkerHealth().deadLetteredTasks).toContain("recoverStaleAnchorSessions");
+  });
+
+  // Issue #1176: processPendingTreasuryMultisig (#895) was fully built and
+  // unit-tested, but never registered in the cycle alongside the worker's
+  // other tasks, so a treasury proposal that reached its signature threshold
+  // never actually got broadcast on its own. This pins it into the cycle,
+  // under the same retry/dead-letter treatment as every sibling task.
+  it("runs processPendingTreasuryMultisig every cycle and survives its failure", async () => {
+    // A sibling test above leaves cleanupChallenges permanently rejecting
+    // (mockRejectedValue, not -Once); clearAllMocks in beforeEach drops call
+    // history but not that implementation, so it must be restored here.
+    h.cleanupChallenges.mockResolvedValue(undefined);
+    h.prisma.treasuryProposal.findMany.mockResolvedValue([]);
+
+    await runWorkerCycle();
+
+    expect(h.prisma.treasuryProposal.findMany).toHaveBeenCalled();
+    expect(getWorkerHealth().lastCycleOutcome).toBe("success");
+
+    h.prisma.treasuryProposal.findMany.mockRejectedValue(
+      Object.assign(new Error("database unreachable"), { status: 503 })
+    );
+
+    await runWorkerCycle();
+
+    expect(getWorkerHealth().deadLetteredTasks).toContain(
+      "processPendingTreasuryMultisig"
+    );
+    // One task dead-lettering must not starve its siblings.
+    expect(h.cleanupChallenges).toHaveBeenCalled();
+
+    // mockRejectedValue (not -Once) persists past clearAllMocks; restore the
+    // default so later tests in this file don't inherit this failure.
+    h.prisma.treasuryProposal.findMany.mockResolvedValue([]);
   });
 });
 

@@ -52,7 +52,8 @@ export const AuditAction = {
 
   // ── Treasury tx proposals (signature collector, caller-supplied XDR) ──
   TREASURY_TX_PROPOSAL_CREATED: "treasury.tx_proposal.created",
-  TREASURY_TX_PROPOSAL_SIGNATURE_ADDED: "treasury.tx_proposal.signature_added",
+  TREASURY_TX_PROPOSAL_SIGNED: "treasury.tx_proposal.signed",
+  TREASURY_TX_PROPOSAL_SIGNATURE_ADDED: "treasury.tx_proposal.signed",
   TREASURY_TX_PROPOSAL_PENDING_UPDATED: "treasury.tx_proposal.pending_updated",
   TREASURY_TX_PROPOSAL_READY: "treasury.tx_proposal.ready",
   TREASURY_TX_PROPOSAL_SUBMITTED: "treasury.tx_proposal.submitted",

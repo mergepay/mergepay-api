@@ -639,7 +639,7 @@ describe("Audit metadata completeness", () => {
       "treasury.proposal.signed"
     );
     expect(AuditAction.TREASURY_TX_PROPOSAL_SIGNATURE_ADDED).toBe(
-      "treasury.tx_proposal.signature_added"
+      "treasury.tx_proposal.signed"
     );
   });
 

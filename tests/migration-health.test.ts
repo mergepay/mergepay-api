@@ -19,7 +19,8 @@
  *     only runs the check when executed directly;
  *   - by default the report goes to `console.log` and an unhealthy result
  *     calls `process.exit(1)`;
- *   - `--timeout` is honoured only when it is a positive integer.
+ *   - `--timeout` is honoured only when it is a positive integer, and
+ *     `--retries` only when it is a non-negative integer.
  *
  * Prisma itself is never invoked: each test hands the check a fake command
  * runner that answers the way the Prisma CLI does. The script's real run
@@ -33,6 +34,7 @@ import { join } from "node:path";
 import * as library from "../src/lib/migration-health";
 import {
   DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_CONNECTION_RETRIES,
   runMigrationHealthCli,
   type CommandRunner,
   type MigrationHealthStatusCode,
@@ -197,7 +199,7 @@ function runState(state: StateCase, args: string[]) {
     execSyncFn: prisma.runner,
     migrationsDir: (state.migrations ?? validMigrations)(),
     // One attempt per state: the fake runner answers every attempt the same
-    // way, and retrying a connection error is covered by
+    // way, and retrying a connection error is covered by --retries below and
     // tests/scripts/migration-health-retry-1172.test.ts.
     connectionRetries: 0,
   });
@@ -340,5 +342,36 @@ describe("runMigrationHealthCli --timeout (#1102)", () => {
 
   it("lets an explicit commandTimeoutMs option win over the flag", () => {
     expect(timeoutsFor(["--timeout=5000"], 1234)).toEqual([1234, 1234, 1234]);
+  });
+});
+
+describe("runMigrationHealthCli --retries", () => {
+  // Attempts at a database that never becomes reachable: each attempt runs
+  // `prisma migrate status` once, and fails there with a connection error.
+  function attemptsFor(args: string[]) {
+    const prisma = fakePrisma({ status: cliFailure(UNREACHABLE) });
+    const output: string[] = [];
+    const returned = runMigrationHealthCli(args, (message) => output.push(message), () => undefined, {
+      databaseUrl: DB_URL,
+      execSyncFn: prisma.runner,
+      migrationsDir: validMigrations(),
+      sleepFn: () => undefined,
+    });
+    expect(returned).toBe(1);
+    expect(output.join("\n")).not.toContain(DB_PASSWORD);
+    return prisma.ran.filter((step) => step === "status").length;
+  }
+
+  it.each([
+    [["--retries=0"], 1],
+    [["--retries", "3"], 4],
+    [[], DEFAULT_CONNECTION_RETRIES + 1],
+    [["--retries=-1"], DEFAULT_CONNECTION_RETRIES + 1],
+    [["--retries=1.5"], DEFAULT_CONNECTION_RETRIES + 1],
+    [["--retries=abc"], DEFAULT_CONNECTION_RETRIES + 1],
+    [["--retries="], DEFAULT_CONNECTION_RETRIES + 1],
+    [["--retries"], DEFAULT_CONNECTION_RETRIES + 1],
+  ])("%j makes %i attempts at an unreachable database", (args, attempts) => {
+    expect(attemptsFor(args)).toBe(attempts);
   });
 });

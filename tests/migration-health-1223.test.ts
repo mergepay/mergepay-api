@@ -48,7 +48,7 @@ describe("migration health drift exit codes (#1223)", () => {
     let diffCalled = false;
     const runner: CommandRunner = (command) => {
       if (command.includes("migrate status")) {
-        const error = new Error("1 migration has not yet been applied:\n20261222000000_add_table");
+        const error = new Error("1 migrations have not yet been applied:\n20261222000000_add_table");
         throw Object.assign(error, { status: 1 });
       }
       if (command.includes("migrate diff")) diffCalled = true;

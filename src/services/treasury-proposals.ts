@@ -154,7 +154,7 @@ async function persistSubmissionFailure(
       : 0;
     await tx.treasuryProposal.update({
       where: { id: proposal.id },
-      data: { status: STATUS.failed, failureReason: failure.rejection.message },
+      data: { status: STATUS.failed, failureReason: failure.failureReason },
     });
     await auditMultisigActionTx(tx, {
       userId: args.userId,

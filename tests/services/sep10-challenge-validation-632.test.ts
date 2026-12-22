@@ -11,6 +11,7 @@ import {
   CHALLENGE_VALIDITY_SECONDS,
 } from "../../src/services/sep10";
 import { config } from "../../src/config";
+import { CLOCK_SKEW_TOLERANCE_SECONDS } from "../../src/lib/time-bounds";
 
 describe("SEP-10 Authentication Challenge Validation & Expiration (#632)", () => {
   const clientKeypair = Keypair.random();
@@ -63,6 +64,26 @@ describe("SEP-10 Authentication Challenge Validation & Expiration (#632)", () =>
     it("rejects null or unbounded timebounds", () => {
       expect(() => validateChallengeTimeBounds(null)).toThrow();
       expect(() => validateChallengeTimeBounds({ minTime: 0, maxTime: 0 })).toThrow();
+    });
+
+    it("accepts a challenge one second before the skew-expiry boundary and rejects it at the boundary", () => {
+      const now = new Date("2026-10-25T12:00:00.000Z");
+      const nowSec = Math.floor(now.getTime() / 1000);
+      const minTime = nowSec - 100;
+
+      expect(() =>
+        validateChallengeTimeBounds(
+          { minTime, maxTime: nowSec - CLOCK_SKEW_TOLERANCE_SECONDS + 1 },
+          now
+        )
+      ).not.toThrow();
+
+      expect(() =>
+        validateChallengeTimeBounds(
+          { minTime, maxTime: nowSec - CLOCK_SKEW_TOLERANCE_SECONDS },
+          now
+        )
+      ).toThrow(/expired/i);
     });
   });
 
@@ -167,6 +188,27 @@ describe("SEP-10 Authentication Challenge Validation & Expiration (#632)", () =>
           config.WEB_AUTH_DOMAIN
         )
       ).toThrow();
+    });
+
+    it("accepts a single weighted signer meeting the required threshold", () => {
+      const weightedSigner = Keypair.random();
+
+      const { transaction } = buildChallenge(clientKeypair.publicKey());
+      const tx = parseTransaction(transaction);
+      tx.sign(weightedSigner);
+      const signedXdr = tx.toEnvelope().toXDR("base64");
+
+      const signers = [{ key: weightedSigner.publicKey(), weight: 2 }];
+      const validSigners = validateChallengeSignerThresholds(
+        signedXdr,
+        serverKeypair().publicKey(),
+        2,
+        signers,
+        config.SEP10_HOME_DOMAIN,
+        config.WEB_AUTH_DOMAIN
+      );
+
+      expect(validSigners).toEqual([weightedSigner.publicKey()]);
     });
 
     it("rejects signatures from unauthorized signers", () => {

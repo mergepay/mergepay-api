@@ -478,6 +478,16 @@ describe("shared retry utility", () => {
         },
       })
     ).toBe(false);
+    for (const code of ["tx_too_early", "tx_bad_auth", "op_no_trust"]) {
+      expect(
+        isTransientHorizonError({
+          response: {
+            data: { extras: { result_codes: { transaction: code } } },
+          },
+        }),
+        code
+      ).toBe(false);
+    }
   });
 
   it("retries transient errors and skips sleeping for terminal errors", async () => {

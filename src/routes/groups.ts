@@ -240,7 +240,7 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
           balances.find((b) => b.userId === auth.id)?.net ?? "0";
         return {
           ...serializeGroup(m.group),
-          memberCount: (m.group as any)._count.members,
+          memberCount: m.group._count.members,
           yourNet,
           netAssetCode: asset.assetCode,
         };

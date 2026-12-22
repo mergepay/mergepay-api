@@ -608,13 +608,15 @@ export const treasuryProposalsService = {
         for (const signature of verified.slice(stored.length)) {
           const pk = signature.publicKey;
           const signerUserId = memberUserIds.get(pk) ?? null;
-          await auditMultisigActionTx(tx, {
-            userId: signerUserId,
+          await logActionTx(tx, {
+            actorId: signerUserId,
             groupId: proposal.groupId,
             actorPublicKey: pk,
             correlationId: args.correlationId ?? null,
             action: AuditAction.TREASURY_PROPOSAL_SIGNED,
-            proposalId: proposal.id,
+            resourceType: "treasury_proposal",
+            resourceId: proposal.id,
+            outcome: "success",
             metadata: {
               // Proposal id and signing timestamp are mirrored into metadata
               // alongside the actor key so every audit row is self-contained

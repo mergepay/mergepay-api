@@ -72,12 +72,16 @@ import {
 import { balanceAssetKey, type Suggestion } from "../services/settlement";
 import {
   freeformSettlementPayloadSchema,
-  settleExpensePayloadSchema,
+  settleExpenseBodySchema,
   settlementConfirmPayloadSchema,
   settlementExecutePayloadSchema,
-  settlementIntentSchema,
-  settlementShareSchema,
-} from "../validations/settlement";
+  type FreeformSettlementPayload,
+  type SettleExpensePayload,
+  type SettlementConfirmPayload,
+  type SettlementExecutePayload,
+} from "../schemas/expense";
+import { settlementIntentSchema, settlementShareSchema } from "../validations/settlement";
+import { validateRequest } from "../middleware/validate-request";
 import { intentExpiry, secondsUntilExpiry } from "../lib/time-bounds";
 import {
   isTerminalSettlementStatus,
@@ -180,7 +184,13 @@ export default async function settlementRoutes(app: FastifyInstance) {
     "/expenses/:id/settle",
     {
       ...createLimit,
-      preHandler: requireGroupRole("member", { param: "id", fromExpense: true, active: true }),
+      // The body is validated by `validateRequest` before the handler runs
+      // (#1095); the group plugin keeps the membership guard ahead of it, so a
+      // non-member still gets 403 rather than a 400 about the body.
+      preHandler: [
+        requireGroupRole("member", { param: "id", fromExpense: true, active: true }),
+        validateRequest({ params: idParamSchema, body: settleExpenseBodySchema }),
+      ],
       schema: {
         tags: ["Settlements"],
         summary: "Settle your share of an expense",
@@ -194,10 +204,10 @@ export default async function settlementRoutes(app: FastifyInstance) {
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id: expenseId } = idParamSchema.parse(req.params);
-    // Strict, structured validation of the optional asset override and the
+    const { id: expenseId } = req.params as { id: string };
+    // Validated by the preHandler: the optional asset override and the
     // signing window. assetCode omitted means "use the expense's own asset".
-    const body = settleExpensePayloadSchema.parse(req.body ?? {});
+    const body = req.body as SettleExpensePayload;
     const idempotencyKey = readIdempotencyKey(req.headers);
 
     const expense = await prisma.expense.findUnique({
@@ -347,7 +357,10 @@ export default async function settlementRoutes(app: FastifyInstance) {
     "/groups/:id/settlements",
     {
       ...createLimit,
-      preHandler: requireGroupRole("member", { param: "id", active: true }),
+      preHandler: [
+        requireGroupRole("member", { param: "id", active: true }),
+        validateRequest({ params: idParamSchema, body: freeformSettlementPayloadSchema }),
+      ],
       schema: {
         tags: ["Settlements"],
         summary: "Settle up against a group's net balance",
@@ -361,10 +374,10 @@ export default async function settlementRoutes(app: FastifyInstance) {
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id: groupId } = idParamSchema.parse(req.params);
-    // Recipient id, on-chain amount, asset, and signing window are all
-    // validated by the shared schema before any lookup or write.
-    const body = freeformSettlementPayloadSchema.parse(req.body);
+    const { id: groupId } = req.params as { id: string };
+    // Recipient id, on-chain amount, asset, and signing window were all
+    // validated by the preHandler before any lookup or write.
+    const body = req.body as FreeformSettlementPayload;
     const idempotencyKey = readIdempotencyKey(req.headers);
 
     if (body.toUserId === auth.id) {
@@ -459,6 +472,9 @@ export default async function settlementRoutes(app: FastifyInstance) {
     "/settlements/:id/confirm",
     {
       ...confirmLimit,
+      preHandler: [
+        validateRequest({ params: idParamSchema, body: settlementConfirmPayloadSchema }),
+      ],
       schema: {
         tags: ["Settlements"],
         summary: "Confirm a settlement with a signed transaction",
@@ -474,8 +490,8 @@ export default async function settlementRoutes(app: FastifyInstance) {
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id } = idParamSchema.parse(req.params);
-    const body = settlementConfirmPayloadSchema.parse(req.body);
+    const { id } = req.params as { id: string };
+    const body = req.body as SettlementConfirmPayload;
 
     const idempotencyKey = readIdempotencyKey(req.headers);
 
@@ -701,10 +717,13 @@ export default async function settlementRoutes(app: FastifyInstance) {
     "/settlements/execute",
     {
       ...executeLimit,
-      preHandler: app.idempotent({
-        scope: "settlement.execute",
-        required: true,
-      }),
+      preHandler: [
+        app.idempotent({
+          scope: "settlement.execute",
+          required: true,
+        }),
+        validateRequest({ body: settlementExecutePayloadSchema }),
+      ],
       schema: {
         tags: ["Settlements"],
         summary: "Execute a settlement (idempotent submission)",
@@ -726,7 +745,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
     },
     async (req, reply) => {
       const auth = requireUser(req);
-      const body = settlementExecutePayloadSchema.parse(req.body);
+      const body = req.body as SettlementExecutePayload;
 
       const settlementRow = await prisma.settlement.findUnique({
         where: { id: body.settlementId },

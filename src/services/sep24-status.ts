@@ -14,7 +14,8 @@
  * into a SEP-24 transaction object, and that decides what an anchor's free-text
  * `message` may contribute to it. It is pure — no database, no Horizon — so the
  * formatting rules can be asserted directly, and both the SEP-24 status route
- * and the anchor-session routes render through it.
+ * and the anchor-session routes render through it. The database-backed status
+ * lookup helpers live in `sep24-status-lookup.ts`.
  *
  * Field names follow the spec's `GET /transaction` response exactly: the three
  * required fields (`id`, `kind`, `status`) plus the optional ones Mergepay can

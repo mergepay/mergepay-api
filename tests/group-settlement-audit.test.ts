@@ -110,13 +110,20 @@ describe("executeGroupSettlement — failure audit logging (#1128)", () => {
     expect(thrown).toBe(original);
   });
 
-  it("does NOT call logActionTx when the settlement work succeeds", async () => {
+  it("writes a success audit entry when the settlement work succeeds", async () => {
     await executeGroupSettlement(
       { settlementId: SETTLEMENT_ID, groupId: GROUP_ID, actorId: ACTOR_ID },
       async () => { /* success — no throw */ }
     );
 
-    expect(logActionTxSpy).not.toHaveBeenCalled();
+    expect(logActionTxSpy).toHaveBeenCalledOnce();
+    const [, params] = logActionTxSpy.mock.calls[0];
+    expect(params.action).toBe("settlement.confirmed");
+    expect(params.resourceType).toBe("settlement");
+    expect(params.resourceId).toBe(SETTLEMENT_ID);
+    expect(params.groupId).toBe(GROUP_ID);
+    expect(params.actorId).toBe(ACTOR_ID);
+    expect(params.outcome).toBe("success");
   });
 
   it("passes the transaction client to the work callback", async () => {

@@ -99,6 +99,7 @@ export function jobLogger(
           jobId,
           outcome: "error",
           reason: safeFailureMessage(error),
+          err: error,
           ...extra,
         },
         msg ?? `${jobType} error`

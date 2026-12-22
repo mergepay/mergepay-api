@@ -54,5 +54,18 @@ export async function executeGroupSettlement(
       });
       throw error;
     }
+    await logActionTx(tx, {
+      actorId: actorId ?? null,
+      groupId,
+      action: AuditAction.SETTLEMENT_CONFIRMED,
+      resourceType: "settlement",
+      resourceId: settlementId,
+      correlationId: correlationId ?? null,
+      outcome: "success",
+      metadata: {
+        status: "confirmed",
+        source: "group_settlement",
+      },
+    });
   });
 }

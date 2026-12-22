@@ -474,6 +474,19 @@ describe("proposal signature audit records", () => {
     expect(prisma.auditLog.create).not.toHaveBeenCalled();
   });
 
+  it("rejects a signature from a removed member even if supplied in memberPublicKeys", async () => {
+    const { signedXdr } = setupSignable(2);
+    prisma.groupMember.findMany.mockResolvedValue([
+      { userId: "u_current", user: { stellarPublicKey: Keypair.random().publicKey() } },
+    ]);
+
+    await expect(
+      treasuryProposalsService.submitSignatures(signArgs(signedXdr))
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_SIGNER" });
+    expect(prisma.treasuryApproval.create).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
   it("writes no audit row for an expired proposal", async () => {
     const { row, signedXdr } = setupSignable(2);
     prisma.treasuryProposal.findUnique.mockResolvedValue({

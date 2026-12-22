@@ -194,8 +194,8 @@ jobs:
         run: npm run prisma:validate
       - name: Deploy Prisma migrations
         run: npx prisma migrate deploy
-      - name: Check migration status
-        run: npm run prisma:status
+      - name: Migration health check
+        run: npm run db:migration-health -- --retries 3
       - name: Verify integration schema drift
         run: npm run prisma:check-drift
       - run: npm run test:integration
@@ -252,8 +252,8 @@ jobs:
       # database. A non-zero exit here means the history cannot be deployed.
       - name: Apply all migrations
         run: npx prisma migrate deploy
-      - name: Confirm migration status
-        run: npm run prisma:status
+      - name: Migration health check
+        run: npm run db:migration-health -- --retries 3
       # Exit code 0 (Empty) means the deployed database equals `schema.prisma`;
       # exit 2 (Not empty) means the migrations drifted from the schema and must
       # be reconciled before merge.

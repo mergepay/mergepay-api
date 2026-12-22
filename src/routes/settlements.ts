@@ -36,6 +36,7 @@ import { stellar, memoText } from "../services/stellar";
 import { validateSettlementXdr } from "../services/settlement-xdr";
 import { shortCode } from "../services/codes";
 import { audit, auditTx, logActionTx } from "../services/audit";
+import { settlementFailureFields } from "../services/settlement-failure";
 import { rateLimited } from "../lib/rate-limit";
 import {
   listGroupSettlements,
@@ -328,6 +329,12 @@ export default async function settlementRoutes(app: FastifyInstance) {
             to: expense.payerUserId,
             amount: myShare.shareAmount.toString(),
             assetCode,
+            assetIssuer,
+            expenseId: expense.id,
+            // Split breakdown: how many participants shared this expense, and
+            // how many of those shares were already settled before this one.
+            shareCount: expense.shares.length,
+            settledShareCount: expense.shares.filter((s) => s.status === "settled").length,
           },
         });
 
@@ -443,6 +450,10 @@ export default async function settlementRoutes(app: FastifyInstance) {
             to: body.toUserId,
             amount: body.amount,
             assetCode: body.assetCode,
+            assetIssuer: body.assetIssuer ?? null,
+            // A freeform settle-up against the group's net balance, not tied
+            // to a single expense's share split.
+            freeform: true,
           },
         });
 
@@ -540,6 +551,10 @@ export default async function settlementRoutes(app: FastifyInstance) {
     try {
       validateSettlementXdr(body.signedXdr, settlementRow);
     } catch (err) {
+      // `settlementFailureFields` classifies the error onto the same stable
+      // vocabulary (src/services/settlement-failure.ts) persisted settlements
+      // use, and scrubs the detail — never the signed envelope itself.
+      const { failureCategory, failureReason } = settlementFailureFields(err);
       await audit({
         correlationId: req.id,
         userId: auth.id,
@@ -547,9 +562,12 @@ export default async function settlementRoutes(app: FastifyInstance) {
         action: "settlement.confirm.validation_failed",
         entityType: "settlement",
         entityId: id,
+        outcome: "failure",
         metadata: {
           // The message is the service's own stable text, never the envelope.
           reason: err instanceof Error ? err.message : "validation failed",
+          errorCategory: failureCategory,
+          failureReason,
         },
       });
       throw err;

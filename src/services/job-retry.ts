@@ -132,6 +132,12 @@ const TRANSIENT_MARKERS = [
   "enotfound",
   "connection refused",
   "stale",
+  // Node's own message for a connection that never established ("connect
+  // ETIMEDOUT 1.2.3.4:443"): nothing reached Horizon, so a resubmission
+  // cannot double-apply anything. Deliberately narrower than a bare
+  // "etimedout"/"timeout" marker, which stays "indeterminate" below because
+  // a *request* that timed out mid-flight may already be on the ledger.
+  "connect etimedout",
 ];
 
 /** How a normalized provider failure category maps to a job retry decision. */

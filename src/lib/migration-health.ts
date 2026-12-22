@@ -285,7 +285,52 @@ function remediationFor(statusCode: MigrationHealthStatusCode): string[] {
   }
 }
 
+export const DEFAULT_CONNECTION_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 1_000;
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
+
 export function checkMigrationHealth(options?: {
+  databaseUrl?: string;
+  execSyncFn?: CommandRunner;
+  migrationsDir?: string;
+  commandTimeoutMs?: number;
+  /**
+   * Transient `connection_error` results (CI's Postgres service reporting
+   * healthy right before it actually accepts connections) are retried this
+   * many times with a short backoff before being returned as a failure.
+   * Every other status code is returned on the first attempt.
+   */
+  connectionRetries?: number;
+  retryDelayMs?: number;
+  sleepFn?: (ms: number) => void;
+}): MigrationHealthStatus {
+  const maxRetries = options?.connectionRetries ?? DEFAULT_CONNECTION_RETRIES;
+  const retryDelayMsValue = options?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  const sleep = options?.sleepFn ?? sleepSync;
+
+  let result = checkMigrationHealthOnce(options);
+  let attempt = 0;
+  const retryNotices: string[] = [];
+  while (result.statusCode === "connection_error" && attempt < maxRetries) {
+    attempt += 1;
+    retryNotices.push(
+      `↻ Retrying migration health check (attempt ${attempt + 1} of ${maxRetries + 1}) after a connection error`
+    );
+    sleep(retryDelayMsValue);
+    result = checkMigrationHealthOnce(options);
+  }
+  if (retryNotices.length > 0) {
+    result = { ...result, diagnostics: [...retryNotices, ...result.diagnostics] };
+  }
+  return result;
+}
+
+function checkMigrationHealthOnce(options?: {
   databaseUrl?: string;
   execSyncFn?: CommandRunner;
   migrationsDir?: string;
@@ -558,18 +603,22 @@ export function formatHealthReport(status: MigrationHealthStatus): string {
   return lines.join("\n");
 }
 
-function parseTimeoutArg(args: readonly string[]): number | undefined {
+function parseIntArg(args: readonly string[], name: string): number | undefined {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg.startsWith("--timeout=")) {
-      const parsed = Number(arg.slice("--timeout=".length));
-      if (Number.isInteger(parsed) && parsed > 0) return parsed;
-    } else if (arg === "--timeout" && i + 1 < args.length) {
+    if (arg.startsWith(`--${name}=`)) {
+      const parsed = Number(arg.slice(name.length + 3));
+      if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+    } else if (arg === `--${name}` && i + 1 < args.length) {
       const parsed = Number(args[i + 1]);
-      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+      if (Number.isInteger(parsed) && parsed >= 0) return parsed;
     }
   }
   return undefined;
+}
+
+function parseTimeoutArg(args: readonly string[]): number | undefined {
+  return parseIntArg(args, "timeout");
 }
 
 /** Testable CLI adapter retained for the existing migration-health script. */
@@ -580,10 +629,16 @@ export function runMigrationHealthCli(
   options?: Parameters<typeof checkMigrationHealth>[0]
 ): number {
   const cliTimeout = parseTimeoutArg(args);
-  const mergedOptions =
-    cliTimeout !== undefined && options?.commandTimeoutMs === undefined
-      ? { ...options, commandTimeoutMs: cliTimeout }
-      : options;
+  const cliRetries = parseIntArg(args, "retries");
+  const mergedOptions = {
+    ...options,
+    ...(cliTimeout !== undefined && options?.commandTimeoutMs === undefined
+      ? { commandTimeoutMs: cliTimeout }
+      : {}),
+    ...(cliRetries !== undefined && options?.connectionRetries === undefined
+      ? { connectionRetries: cliRetries }
+      : {}),
+  };
   const result = checkMigrationHealth(mergedOptions);
   log(args.includes("--json") ? JSON.stringify(result, null, 2) : formatHealthReport(result));
   const exitCode = result.healthy ? 0 : 1;

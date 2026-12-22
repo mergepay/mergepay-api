@@ -7,8 +7,9 @@
  * applies so a cent is never created or destroyed by the split:
  *
  *   - all arithmetic runs in BigInt stroops, never floating point;
- *   - every share except the first is floored to `total / n`;
- *   - the entire remainder lands on the first participant;
+ *   - every share is floored to `total / n`, then the `total % n` leftover
+ *     stroops go one each to the first `total % n` participants (#1348), so
+ *     no two shares differ by more than one stroop;
  *   - the shares always sum back to exactly the original expense total.
  *
  * The file deliberately drives `computeShares` with prime stroop totals and
@@ -38,7 +39,7 @@ describe("computeShares — equal split rounding", () => {
     expect(stroopsOf(shares)).toBe(toStroops("9"));
   });
 
-  it("floors every share and gives the entire remainder to the first participant", () => {
+  it("floors every share and gives the single leftover stroop to the first participant", () => {
     const shares = computeShares("10", "equal", participants(3));
 
     const total = toStroops("10"); // 100_000_000 stroops
@@ -99,7 +100,7 @@ describe("computeShares — prime amounts across three or more participants", ()
     ["0.0000007", 3, [3n, 2n, 2n]],
     ["0.0000011", 5, [3n, 2n, 2n, 2n, 2n]],
     ["0.0000013", 4, [4n, 3n, 3n, 3n]],
-    ["0.0000017", 6, [7n, 2n, 2n, 2n, 2n, 2n]],
+    ["0.0000017", 6, [3n, 3n, 3n, 3n, 3n, 2n]],
     ["97", 3, [323333334n, 323333333n, 323333333n]],
   ] as const)("%s split among %i participants is exact", (amount, count, expected) => {
     const shares = computeShares(amount, "equal", participants(count));
@@ -108,7 +109,7 @@ describe("computeShares — prime amounts across three or more participants", ()
     expect(stroopsOf(shares)).toBe(toStroops(amount));
   });
 
-  it("spreads the whole remainder onto the first share, keeping others floored", () => {
+  it("gives a one-stroop remainder to the first share, keeping others floored", () => {
     // 11 stroops among 5: floor is 2, remainder 11 - 2*5 = 1.
     const shares = computeShares("0.0000011", "equal", participants(5));
     const stroops = shares.map((s) => toStroops(s.shareAmount));
@@ -118,20 +119,27 @@ describe("computeShares — prime amounts across three or more participants", ()
     expect(stroops[0] - stroops[1]).toBe(1n); // bounded by the remainder
   });
 
-  it("bounds the spread between the largest and smallest share to n-1 stroops", () => {
-    // 97 stroops among 4 leaves a 1-stroop remainder; no share may drift by
-    // more than that remainder, which is what a float split would do.
-    const shares = computeShares("0.0000097", "equal", participants(4));
-    const stroops = shares.map((s) => toStroops(s.shareAmount));
-    const remainder = toStroops("0.0000097") % 4n;
+  it("bounds the spread between the largest and smallest share to one stroop", () => {
+    // 97 stroops among 4 leaves a 1-stroop remainder; 0.0000017 among 6 leaves
+    // 5. Either way no share may sit more than one stroop above another (#1348)
+    // — parking a 5-stroop remainder on one share is what the old split did.
+    for (const [amount, count] of [
+      ["0.0000097", 4],
+      ["0.0000017", 6],
+    ] as const) {
+      const stroops = computeShares(amount, "equal", participants(count)).map((s) =>
+        toStroops(s.shareAmount)
+      );
+      const max = stroops.reduce((a, b) => (a > b ? a : b));
+      const min = stroops.reduce((a, b) => (a < b ? a : b));
 
-    expect(stroops[0] - stroops[1]).toBe(remainder);
-    expect(stroops.slice(1).every((v) => v === stroops[1])).toBe(true);
+      expect(max - min <= 1n).toBe(true);
+    }
   });
 
   it("assigns the whole tiny total to the first participant when n does not fit", () => {
     // 1 stroop cannot be shared by 5 without going sub-stroop: the first
-    // participant absorbs it and the others get 0, but the total is preserved.
+    // participant receives it and the others get 0, but the total is preserved.
     const shares = computeShares("0.0000001", "equal", participants(5));
 
     expect(shares.map((s) => s.shareAmount)).toEqual([
@@ -172,13 +180,15 @@ describe("computeShares — total conservation across the split matrix", () => {
       // Acceptance: shares sum to exactly the original expense total.
       expect(stroopsOf(shares)).toBe(total);
 
-      // Exact-integer distribution: floor for everyone but the first, and
-      // the entire remainder parked on the first share.
+      // Exact-integer distribution (#1348): everyone gets the floor, and the
+      // `remainder` leftover stroops go one each to the first `remainder`
+      // participants.
       const base = total / BigInt(count);
-      const remainder = total - base * BigInt(count);
+      const remainder = Number(total - base * BigInt(count));
       const stroops = shares.map((s) => toStroops(s.shareAmount));
-      expect(stroops[0]).toBe(base + remainder);
-      expect(stroops.slice(1)).toEqual(Array.from({ length: count - 1 }, () => base));
+      expect(stroops).toEqual(
+        Array.from({ length: count }, (_, i) => (i < remainder ? base + 1n : base))
+      );
 
       // Results stay canonical decimals (7dp, no exponent notation).
       for (const share of shares) {
@@ -194,7 +204,7 @@ describe("computeShares — total conservation across the split matrix", () => {
     ["1000000", 9],
   ])("percentage split of %s among %i participants conserves the total", (amount, count) => {
     // Even percentages that do not divide the total: every floor throws away
-    // stroops that must resurface on the first share.
+    // stroops that must resurface, one per share, on the largest remainders.
     const evenPercent = 100 / count;
     const shares = computeShares(
       amount,
@@ -234,29 +244,31 @@ describe("computeShares — percentage split rounding", () => {
     expect(stroopsOf(shares)).toBe(toStroops("100"));
   });
 
-  it("parks floor losses from fractional percentages on the first share", () => {
-    // 7 stroops * 33.33% floors to 2 stroops, so all three shares floor to 2
-    // and the lost stroop must reappear on the first share.
+  it("hands a floor loss to the share with the largest fractional remainder", () => {
+    // 7 stroops at 33.33/33.33/33.34% is exactly 2.3331/2.3331/2.3338, so all
+    // three shares floor to 2 and the lost stroop goes to c, whose exact share
+    // is closest to the next stroop (#1348).
     const shares = computeShares("0.0000007", "percentage", [
       { userId: "a", percent: 33.33 },
       { userId: "b", percent: 33.33 },
       { userId: "c", percent: 33.34 },
     ]);
 
-    expect(shares.map((s) => toStroops(s.shareAmount))).toEqual([3n, 2n, 2n]);
+    expect(shares.map((s) => toStroops(s.shareAmount))).toEqual([2n, 2n, 3n]);
     expect(stroopsOf(shares)).toBe(7n);
   });
 
   it("still conserves the total when tiny totals floor shares to zero", () => {
-    // 3 stroops: 33.33% floors to 0, 33.34% floors to 1. The 2-stroop gap
-    // that flooring leaves behind is parked on the first share.
+    // 3 stroops: 33.33% is 0.9999 and floors to 0, 33.34% is 1.0002 and floors
+    // to 1. The 2 stroops flooring leaves behind go to a and b, whose 0.9999
+    // fractions are the largest — not both onto the first share (#1348).
     const shares = computeShares("0.0000003", "percentage", [
       { userId: "a", percent: 33.33 },
       { userId: "b", percent: 33.33 },
       { userId: "c", percent: 33.34 },
     ]);
 
-    expect(shares.map((s) => toStroops(s.shareAmount))).toEqual([2n, 0n, 1n]);
+    expect(shares.map((s) => toStroops(s.shareAmount))).toEqual([1n, 1n, 1n]);
     expect(stroopsOf(shares)).toBe(3n);
   });
 

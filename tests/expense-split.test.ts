@@ -9,8 +9,9 @@
  * These tests pin the arithmetic contract:
  *   - shares always sum *exactly* to the expense total (no stranded stroops);
  *   - a single participant and an empty list never divide by zero;
- *   - equal and percentage splits floor first and dump the remainder on one
- *     share, never silently dropping or inventing value;
+ *   - equal and percentage splits floor first and then hand the leftover
+ *     stroops out one at a time (#1348), so no share carries more than one
+ *     stroop of rounding and no value is silently dropped or invented;
  *   - the engine is currency-agnostic — XLM and USDC are both 7-decimal Stellar
  *     assets, so identical amounts must produce identical shares in either.
  *
@@ -74,15 +75,17 @@ describe("computeShares — equal split", () => {
     expectDistributesExactly(shares, "7");
   });
 
-  it("absorbs a multi-stroop remainder on the first share (101 / 7)", () => {
+  it("spreads a multi-stroop remainder one stroop each (101 / 7)", () => {
     const shares = computeShares(
       "101",
       "equal",
       members("a", "b", "c", "d", "e", "f", "g")
     );
-    expect(shares[0].shareAmount).toBe("14.4285716");
-    expect(shares.slice(1).map((s) => s.shareAmount)).toEqual([
-      "14.4285714",
+    // 1,010,000,000 stroops / 7 = 144,285,714 remainder 2: the first two
+    // members get one extra stroop each instead of the first taking both.
+    expect(shares.map((s) => s.shareAmount)).toEqual([
+      "14.4285715",
+      "14.4285715",
       "14.4285714",
       "14.4285714",
       "14.4285714",
@@ -130,10 +133,11 @@ describe("computeShares — equal split", () => {
       "equal",
       members("a", "b", "c", "d", "e", "f", "g")
     );
-    expect(shares[0].shareAmount).toBe("0.1428574");
-    expect(shares.slice(1).map((s) => s.shareAmount)).toEqual(
-      Array(6).fill("0.1428571")
-    );
+    // 10,000,000 stroops / 7 = 1,428,571 remainder 3.
+    expect(shares.map((s) => s.shareAmount)).toEqual([
+      ...Array(3).fill("0.1428572"),
+      ...Array(4).fill("0.1428571"),
+    ]);
     expectDistributesExactly(shares, "1");
   });
 
@@ -145,13 +149,14 @@ describe("computeShares — equal split", () => {
         const shares = computeShares(amount, "equal", members(...ids));
         expect(shares).toHaveLength(n);
         expectDistributesExactly(shares, amount);
-        // Remainder lands on the first share; the rest are a flat floor.
+        // Leftover stroops go one each to the earliest shares (#1348): the
+        // shares never increase down the list, and the first and last
+        // differ by at most one stroop.
+        const stroops = shares.map((s) => toStroops(s.shareAmount));
         for (let i = 1; i < n; i++) {
-          expect(toStroops(shares[0].shareAmount)).toBeGreaterThanOrEqual(
-            toStroops(shares[i].shareAmount)
-          );
-          expect(shares[i].shareAmount).toBe(shares[1].shareAmount);
+          expect(stroops[i - 1]).toBeGreaterThanOrEqual(stroops[i]);
         }
+        expect(stroops[0] - stroops[n - 1]).toBeLessThanOrEqual(1n);
       }
     }
   });
@@ -208,7 +213,7 @@ describe("computeShares — percentage split", () => {
     expectDistributesExactly(shares, "713.5");
   });
 
-  it("drops the leftover stroop onto the first share (1 stroop @ 50/50)", () => {
+  it("gives a tied leftover stroop to the earlier share (1 stroop @ 50/50)", () => {
     const shares = computeShares("0.0000001", "percentage", [
       { userId: "a", percent: 50 },
       { userId: "b", percent: 50 },
@@ -363,8 +368,8 @@ describe("computeShares — XLM and USDC", () => {
       expectDistributesExactly(shares, "101");
       // The engine is asset-agnostic; the currency never changes the arithmetic.
       expect(shares.map((s) => s.shareAmount)).toEqual([
-        "33.6666668",
-        "33.6666666",
+        "33.6666667",
+        "33.6666667",
         "33.6666666",
       ]);
       expect(assetCode).toMatch(/^(XLM|USDC)$/);

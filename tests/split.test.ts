@@ -2,9 +2,11 @@
  * Split calculation tests — rounding must be deterministic and lossless.
  *
  * Expenses are divided in integer stroops (1e7 per unit), never in floats.
- * Whenever a division does not come out even, `computeShares` awards the
- * leftover stroops to the first participant (the payer when the payer is
- * listed first), so the shares always sum to exactly the original total.
+ * Whenever a division does not come out even, `computeShares` hands the
+ * leftover stroops out one at a time — to the earliest participants for an
+ * equal split, to the largest fractional shares for a percentage split
+ * (#1348) — so the shares always sum to exactly the original total and no
+ * share carries more than one stroop of rounding.
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -60,9 +62,9 @@ describe("computeShares: equal split rounding", () => {
     ).toEqual(["3", "3", "3"]);
   });
 
-  it("awards every leftover stroop to the first participant", () => {
+  it("awards a single leftover stroop to the first participant", () => {
     const shares = computeShares("100", "equal", participants(3));
-    // 100 / 3 = 33.3333333r stroops; the first share absorbs the extra stroop.
+    // 100 / 3 = 33.3333333r stroops; the first share takes the one extra stroop.
     expect(shares.map((s) => s.shareAmount)).toEqual([
       "33.3333334",
       "33.3333333",
@@ -71,22 +73,20 @@ describe("computeShares: equal split rounding", () => {
     expectExactTotal(shares, "100");
   });
 
-  it("gives every non-first participant the truncated floor share", () => {
+  it("gives the first total % n participants one stroop over the floor share", () => {
     for (const amount of TOTALS) {
       for (const count of PARTICIPANT_COUNTS) {
         const shares = computeShares(amount, "equal", participants(count));
         const total = toStroops(amount);
         const base = total / BigInt(count);
+        const remainder = Number(total % BigInt(count));
 
-        for (const share of shares.slice(1)) {
-          expect(toStroops(share.shareAmount)).toBe(base);
-        }
-        // First share = total - (n - 1) * floor(total / n), i.e. the remainder
-        // (always less than one stroop per extra participant) lands here.
-        expect(toStroops(shares[0].shareAmount)).toBe(
-          total - base * BigInt(count - 1)
-        );
-        expect(toStroops(shares[0].shareAmount)).toBeGreaterThanOrEqual(base);
+        // Every share is the floor or one stroop more (#1348): the remainder
+        // is spread over the first `remainder` participants instead of being
+        // stacked on the first one.
+        shares.forEach((share, i) => {
+          expect(toStroops(share.shareAmount)).toBe(i < remainder ? base + 1n : base);
+        });
         expectExactTotal(shares, amount);
       }
     }
@@ -170,17 +170,18 @@ describe("computeShares: percentage split rounding", () => {
     expectExactTotal(shares, "10");
   });
 
-  it("gives the leftover stroop to the first participant", () => {
+  it("gives the leftover stroop to the largest fractional share", () => {
     const shares = computeShares("0.000001", "percentage", [
       { userId: "a", percent: 33.33 },
       { userId: "b", percent: 33.33 },
       { userId: "c", percent: 33.34 },
     ]);
-    // 10 stroops split 33.33/33.33/33.34 floors to 3/3/3; the first takes +1.
+    // 10 stroops split 33.33/33.33/33.34 is exactly 3.333/3.333/3.334, which
+    // floors to 3/3/3; c's .334 is the largest fraction, so c takes +1.
     expect(shares.map((s) => s.shareAmount)).toEqual([
+      "0.0000003",
+      "0.0000003",
       "0.0000004",
-      "0.0000003",
-      "0.0000003",
     ]);
     expectExactTotal(shares, "0.000001");
   });

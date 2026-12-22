@@ -15,46 +15,54 @@
  */
 
 import { FastifyInstance } from "fastify";
+import {
+  type TreasuryMultisigProposalPayload,
+  treasuryProposalGroupParamsSchema,
+  treasuryProposalListQuerySchema,
+  treasuryProposalRejectSchema,
+  treasuryProposalSignSchema,
+  validateTreasuryMultisigProposalCreateRequest,
+} from "../validations/treasury";
 import { z } from "zod";
 import { treasuryProposalCreateSchema, treasuryProposalSignSchema, treasuryProposalParamsSchema, treasuryProposalSignParamsSchema } from "../validations/treasury";
 import { prisma } from "../db";
+import { mpMemoSchema, stellarAccountIdSchema } from "../lib/stellar-validation";
+import { assetCodeSchema, assetIssuerSchema } from "../schemas/asset";
+import { composeWhere, dateRangeWhere } from "../schemas/common";
 import { rateLimited } from "../lib/rate-limit";
 import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
-import { requireMembership, requireAdmin } from "../services/access";
-import { stellar } from "../services/stellar";
+import { requireGroupRole } from "../middleware";
+import { getTreasuryAccount } from "../services/treasury-stellar";
 import { isPositive } from "../services/money";
-import {
-  serializeGroup,
-  serializeTreasuryProposal,
-} from "../serializers";
+import { serializeGroup, serializeTreasuryProposal } from "../serializers";
 import { treasuryProposalsService } from "../services/treasury-proposals";
 import {
   buildPage,
   cursorFilter,
   cursorOrderBy,
-  paginationQuerySchema,
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
-
-/** Convert Zod failures into the API's documented 400 response, not a 500. */
-function parseProposalInput<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> {
-  const result = schema.safeParse(input);
-  if (!result.success) throw Errors.badRequest("invalid_request", "Invalid treasury proposal request");
-  return result.data;
-}
 
 export default async function treasuryProposalRoutes(app: FastifyInstance) {
   app.addHook("preHandler", app.authenticate);
 
   // -- POST /groups/:groupId/treasury/proposals -------------------------------
-  app.post("/groups/:groupId/treasury/proposals", rateLimited("treasuryPropose"), async (req) => {
+  app.post(
+    "/groups/:groupId/treasury/proposals",
+    {
+      ...rateLimited("treasuryPropose"),
+      preHandler: [
+        requireGroupRole("admin", { param: "groupId" }),
+        validateTreasuryMultisigProposalCreateRequest,
+      ],
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { groupId } = parseProposalInput(treasuryProposalParamsSchema, req.params);
-    const body = parseProposalInput(treasuryProposalCreateSchema, req.body);
-    await requireAdmin(groupId, auth.id);
+    const { groupId } = treasuryProposalGroupParamsSchema.parse(req.params);
+    const body = req.body as TreasuryMultisigProposalPayload;
 
     if (!isPositive(body.amount)) {
       throw Errors.badRequest("invalid_amount", "Amount must be positive");
@@ -81,6 +89,8 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
           assetCode: body.assetCode,
           assetIssuer: body.assetIssuer ?? null,
           memo: body.memo ?? null,
+          expiresInDays: body.expiresInDays,
+          correlationId: req.id,
         },
         threshold
       );
@@ -103,16 +113,33 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
   // Membership is checked before any row is read, and the `groupId` filter is
   // what scopes the page. The cursor only moves where a page starts inside
   // that already-authorized scope; it never widens it.
-  app.get("/groups/:groupId/treasury/proposals", async (req) => {
-    const auth = requireUser(req);
+  app.get(
+    "/groups/:groupId/treasury/proposals",
+    {
+      preHandler: requireGroupRole("member", { param: "groupId" }),
+      schema: {
+        description:
+          "Accepts the shared pagination parameters plus optional status, creatorId, startDate, and endDate filters.",
+      },
+    },
+    async (req) => {
     const { groupId } = z.object({ groupId: z.string() }).parse(req.params);
-    await requireMembership(groupId, auth.id);
 
-    const { cursor, limit, order } = paginationQuerySchema.parse(req.query ?? {});
+    const { cursor, limit, order, status, creatorId, startDate, endDate } =
+      treasuryProposalListQuerySchema.parse(req.query ?? {});
     const position = requireCursor(cursor);
+    const createdAt = dateRangeWhere({ startDate, endDate });
+    const cursorScope = cursorFilter(position, order);
+    const filters = [
+      { groupId },
+      ...(status ? [{ status }] : []),
+      ...(creatorId ? [{ creatorId }] : []),
+      ...(createdAt ? [{ createdAt }] : []),
+    ];
+    const where = composeWhere(filters, cursorScope, ["createdAt"]);
 
     const proposals = await prisma.treasuryProposal.findMany({
-      where: { groupId, ...cursorFilter(position, order) },
+      where,
       orderBy: cursorOrderBy(order),
       take: takeForPage(limit),
     });
@@ -124,16 +151,20 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
   // -- POST /groups/:groupId/treasury/proposals/:proposalId/sign --------------
   app.post(
     "/groups/:groupId/treasury/proposals/:proposalId/sign",
-    rateLimited("treasurySubmit"),
+    {
+      ...rateLimited("treasurySubmit"),
+      preHandler: requireGroupRole("member", { param: "groupId" }),
+    },
     async (req) => {
       const auth = requireUser(req);
-      const { groupId, proposalId } = parseProposalInput(treasuryProposalSignParamsSchema, req.params);
-      await requireMembership(groupId, auth.id);
+      const { groupId, proposalId } = z
+        .object({ groupId: z.string(), proposalId: z.string() })
+        .parse(req.params);
       // The service enforces the persisted proposal/group relationship. Keep
       // authorization based on the authenticated member and requested group,
       // without performing a second resource lookup that changes legacy error
       // behavior for proposal-state validation.
-      const body = parseProposalInput(treasuryProposalSignSchema, req.body);
+      const body = treasuryProposalSignSchema.parse(req.body ?? {});
 
       // Load group members to constrain which signers are accepted.
       const members = await prisma.groupMember.findMany({
@@ -148,6 +179,10 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
         memberPublicKeys,
         signedXdr: body.signedXdr,
         userId: auth.id,
+        // The verified session's public key, recorded as the actor on the
+        // submission/failure audit rows the service writes transactionally.
+        actorPublicKey: auth.stellarPublicKey,
+        correlationId: req.id,
       });
 
       // The service writes signature/submission audit records inside its
@@ -156,6 +191,7 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
       const proposal = await prisma.treasuryProposal.findUnique({
         where: { id: proposalId },
       });
+      if (!proposal) throw Errors.notFound("Treasury proposal not found");
       return {
         proposal: serializeTreasuryProposal(proposal),
         signatureCount: result.signatureCount,
@@ -166,11 +202,38 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
     }
   );
 
+  // -- POST /groups/:groupId/treasury/proposals/:proposalId/reject ------------
+  app.post(
+    "/groups/:groupId/treasury/proposals/:proposalId/reject",
+    {
+      ...rateLimited("treasurySubmit"),
+      preHandler: requireGroupRole("admin", { param: "groupId" }),
+    },
+    async (req) => {
+      const auth = requireUser(req);
+      const { groupId, proposalId } = z
+        .object({ groupId: z.string(), proposalId: z.string() })
+        .parse(req.params);
+      const body = treasuryProposalRejectSchema.parse(req.body ?? {});
+
+      const proposal = await treasuryProposalsService.reject({
+        proposalId,
+        groupId,
+        userId: auth.id,
+        actorPublicKey: auth.stellarPublicKey,
+        reason: body.reason ?? null,
+      });
+
+      return { proposal: serializeTreasuryProposal(proposal) };
+    }
+  );
+
   // -- GET /groups/:groupId/treasury/status -----------------------------------
-  app.get("/groups/:groupId/treasury/status", async (req) => {
-    const auth = requireUser(req);
+  app.get(
+    "/groups/:groupId/treasury/status",
+    { preHandler: requireGroupRole("member", { param: "groupId" }) },
+    async (req) => {
     const { groupId } = z.object({ groupId: z.string() }).parse(req.params);
-    await requireMembership(groupId, auth.id);
 
     const group = await prisma.group.findUnique({ where: { id: groupId } });
     if (!group?.treasuryEnabled || !group.treasuryAccountPublicKey) {
@@ -180,17 +243,13 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
       );
     }
 
-    const snapshot = await stellar.loadAccount(group.treasuryAccountPublicKey);
+    const view = await getTreasuryAccount(group.treasuryAccountPublicKey);
     return {
       group: serializeGroup(group),
-      publicKey: group.treasuryAccountPublicKey,
-      balances: snapshot.balances.map((b) => ({
-        assetCode: b.assetCode,
-        assetIssuer: b.assetIssuer,
-        balance: b.balance,
-      })),
-      signers: snapshot.signers,
-      thresholds: snapshot.thresholds,
+      publicKey: view.publicKey,
+      balances: view.balances,
+      signers: view.signers,
+      thresholds: view.thresholds,
       requiredSigners: group.treasuryRequiredSigners ?? 1,
       networkPassphrase: config.networkPassphrase,
     };

@@ -48,6 +48,21 @@ describe("classifyJobFailure", () => {
       "indeterminate"
     );
   });
+
+  // #1169: a connection to Horizon that never established is safe to retry
+  // outright, because nothing was submitted; a request that timed out
+  // mid-flight stays "indeterminate" so the worker checks the ledger first.
+  it("treats a connection that never established (connect ETIMEDOUT) as transient", () => {
+    expect(
+      classifyJobFailure(new Error("connect ETIMEDOUT 169.254.169.254:443"))
+    ).toBe("transient");
+  });
+
+  it("still treats a mid-flight request timeout as indeterminate, not transient", () => {
+    expect(classifyJobFailure(new Error("Request timed out after 5000ms"))).toBe(
+      "indeterminate"
+    );
+  });
 });
 
 describe("retry policy configuration", () => {

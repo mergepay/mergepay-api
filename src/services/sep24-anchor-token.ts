@@ -36,16 +36,24 @@
  * no-ops rather than regressions — that guarantee lives there, not here.
  */
 import jwt from "jsonwebtoken";
-import pino from "pino";
-import { z } from "zod";
 import { config } from "../config";
 import { prisma } from "../db";
 import { Errors } from "../errors";
+import { createLogger } from "../lib/logger";
+import { sep24CallbackSchema, type Sep24Callback } from "../schemas/sep24";
 import { anchorService, mapAnchorStatus } from "./anchor";
 import { applyAnchorSessionTransition } from "./anchor-status";
 import { audit } from "./audit";
+import { AuditAction } from "./audit-actions";
+import {
+  accountPublicKeys,
+  sep24CallbackAuditMetadata,
+  sep24LifecycleAction,
+} from "./sep24-audit";
+import { sanitizeStatusReason } from "./sep24-status";
+import { isRecognisedSep24Status } from "./sep24-types";
 
-const log = pino({ name: "sep24" });
+const log = createLogger({ name: "sep24" });
 
 /**
  * Anchor statuses that mean the transfer will not complete but which
@@ -80,60 +88,11 @@ const RECOGNISED_STATUSES = new Set([
   ...TERMINAL_FAILURE_STATUSES,
 ]);
 
-/**
- * The SEP-24 transaction object, in both shapes anchors send it: wrapped in a
- * `transaction` envelope (the shape most anchors reuse from their
- * `GET /transaction` response) or flattened at the top level.
- *
- * `passthrough` is deliberate — anchors add fields freely, and an unrecognized
- * one must never reject an otherwise valid callback. Only what Mergepay reads
- * is validated.
- */
-const transactionFields = z.object({
-  id: z.string().min(1).max(255),
-  status: z.string().min(1).max(64),
-  kind: z.string().max(64).optional(),
-  amount_in: z.string().max(64).nullish(),
-  amount_out: z.string().max(64).nullish(),
-  amount_fee: z.string().max(64).nullish(),
-  stellar_transaction_id: z.string().max(128).nullish(),
-  external_transaction_id: z.string().max(255).nullish(),
-  message: z.string().max(1024).nullish(),
-});
-
-export const sep24CallbackSchema = z
-  .object({
-    transaction: transactionFields.passthrough().optional(),
-    id: z.string().min(1).max(255).optional(),
-    status: z.string().min(1).max(64).optional(),
-  })
-  .passthrough()
-  .transform((body, ctx) => {
-    const transaction = body.transaction;
-    const id = transaction?.id ?? body.id;
-    const status = transaction?.status ?? body.status;
-
-    if (!id || !status) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message:
-          "SEP-24 callback must carry a transaction id and status, either at the top level or under `transaction`",
-      });
-      return z.NEVER;
-    }
-
-    return {
-      externalTransactionId: id,
-      rawStatus: status,
-      message: transaction?.message ?? null,
-      stellarTransactionId: transaction?.stellar_transaction_id ?? null,
-      amountIn: transaction?.amount_in ?? null,
-      amountOut: transaction?.amount_out ?? null,
-      amountFee: transaction?.amount_fee ?? null,
-    };
-  });
-
-export type Sep24Callback = z.infer<typeof sep24CallbackSchema>;
+// The callback payload contract lives in src/schemas/sep24.ts — the single
+// source of truth shared by every SEP-24 callback surface. It is re-exported
+// here so JWT-authenticated callers keep one obvious import home.
+export { sep24CallbackSchema };
+export type { Sep24Callback };
 
 /** Normalize a raw anchor status onto the session status vocabulary. */
 export function toSessionStatus(rawStatus: string): string {
@@ -143,7 +102,9 @@ export function toSessionStatus(rawStatus: string): string {
 
 /** Whether this handler recognises the status the anchor reported. */
 export function isRecognisedStatus(rawStatus: string): boolean {
-  return RECOGNISED_STATUSES.has(rawStatus);
+  // Delegates to the canonical status tables in ./sep24-types so this handler
+  // cannot drift from the mapper or the session state machine again.
+  return isRecognisedSep24Status(rawStatus);
 }
 
 /**
@@ -240,19 +201,23 @@ export async function applySep24Callback(
 
   const sessions = await prisma.anchorSession.findMany({
     where: { externalTransactionId: callback.externalTransactionId },
-    select: { id: true, status: true },
+    select: { id: true, status: true, kind: true, userId: true },
   });
 
   if (sessions.length === 0) {
     await audit({
-      action: "sep24.callback.unmatched",
+      correlationId: `job_sep24_callback_${callback.externalTransactionId}`,
+      action: AuditAction.SEP24_CALLBACK_UNMATCHED,
       entityType: "anchor_session",
       entityId: callback.externalTransactionId,
       outcome: "failure",
-      metadata: { rawStatus: callback.rawStatus, status },
+      metadata: sep24CallbackAuditMetadata(callback),
     });
     return { matched: 0, updated: 0, status };
   }
+
+  const publicKeys = await accountPublicKeys(sessions.map((session) => session.userId));
+  const callbackMetadata = sep24CallbackAuditMetadata(callback);
 
   let updated = 0;
   for (const session of sessions) {
@@ -260,17 +225,23 @@ export async function applySep24Callback(
       sessionId: session.id,
       nextStatus: status,
       source: "webhook",
+      rawStatus: callback.rawStatus,
       extraData: buildExtraData(callback),
+      reason: sanitizeStatusReason(callback.message),
+      auditAction: sep24LifecycleAction(session.kind, status),
+      auditMetadata: callbackMetadata,
+      actorPublicKey: publicKeys.get(session.userId),
     });
     if (result.changed) updated += 1;
   }
 
   await audit({
-    action: "sep24.callback.applied",
+    correlationId: `job_sep24_callback_${callback.externalTransactionId}`,
+    action: AuditAction.SEP24_CALLBACK_APPLIED,
     entityType: "anchor_session",
     entityId: callback.externalTransactionId,
     metadata: {
-      rawStatus: callback.rawStatus,
+      ...callbackMetadata,
       status,
       matched: sessions.length,
       updated,
@@ -283,12 +254,16 @@ export async function applySep24Callback(
 /**
  * Callback fields worth persisting alongside the transition.
  *
- * The Stellar transaction hash is recorded on completion so a settled deposit
- * can be traced to its on-chain payment. The anchor's JWT and the raw payload
- * are never persisted.
+ * Only sanitized text is persisted on the session row. The Stellar transaction
+ * hash and amounts travel to the audit record instead (see sep24-audit.ts);
+ * the anchor's JWT and the raw payload are never persisted.
  */
 function buildExtraData(callback: Sep24Callback) {
   const extra: Record<string, unknown> = {};
-  if (callback.message) extra.failureReason = callback.message.slice(0, 500);
+  // Sanitized on the way in, not only on the way out: this column is returned
+  // to clients as `failureReason` on the session payload, and an anchor's
+  // message is untrusted text.
+  const reason = sanitizeStatusReason(callback.message);
+  if (reason) extra.failureReason = reason;
   return Object.keys(extra).length > 0 ? extra : undefined;
 }

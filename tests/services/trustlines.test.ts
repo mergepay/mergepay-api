@@ -2,7 +2,14 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 
 const h = vi.hoisted(() => {
   const loadAccount = vi.fn();
+  const idempotencyKey = {
+    findUnique: vi.fn(async () => null),
+    create: vi.fn(async () => ({})),
+    update: vi.fn(async () => ({})),
+    updateMany: vi.fn(async () => ({ count: 0 })),
+  };
   const prisma: any = {
+    idempotencyKey,
     groupMember: {
       findMany: vi.fn(async () => []),
       // requireMembership reads this before the route body runs.
@@ -277,7 +284,7 @@ describe("POST /groups/:id/expenses — trustline validation", () => {
     return app.inject({
       method: "POST",
       url: `/groups/${GROUP_ID}/expenses`,
-      headers: authHeader(),
+      headers: { ...authHeader(), "x-idempotency-key": "expense-auto" },
       payload: {
         title: "Dinner",
         amount: "20.0000000",
@@ -342,8 +349,8 @@ describe("POST /groups/:id/expenses — trustline validation", () => {
 
     expect(res.statusCode).toBe(400);
     const body = res.json();
-    expect(body.code).toBe("MISSING_TRUSTLINES");
-    expect(body.details.missing[0].userId).toBe("user_2");
+    expect(body.error.code).toBe("MISSING_TRUSTLINES");
+    expect(body.error.details.missing[0].userId).toBe("user_2");
     // Rejected before anything was written.
     expect(prisma.expense.create).not.toHaveBeenCalled();
   });

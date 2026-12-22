@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   DEFAULT_PAGE_SIZE,
+  GROUP_LIST_MAX_PAGE_SIZE,
   MAX_PAGE_SIZE,
   buildPage,
   cursorFilter,
@@ -11,6 +12,7 @@ import {
   requireCursor,
   takeForPage,
 } from "../src/lib/pagination";
+import { paginationQuerySchema as standardizedPaginationQuerySchema } from "../src/schemas/pagination";
 import { signToken } from "../src/plugins/auth";
 
 const h = vi.hoisted(() => {
@@ -44,6 +46,30 @@ const prisma = h.prisma;
 
 const GROUP_ID = "group_1";
 const USER_ID = "user_1";
+
+describe("standardized pagination query schema", () => {
+  it("coerces query strings and applies page defaults", () => {
+    expect(standardizedPaginationQuerySchema.parse({})).toEqual({
+      limit: 20,
+      page: 1,
+    });
+    expect(
+      standardizedPaginationQuerySchema.parse({ limit: "25", page: "3" })
+    ).toEqual({ limit: 25, page: 3 });
+    expect(
+      standardizedPaginationQuerySchema.parse({ limit: "100", page: "1" })
+    ).toEqual({ limit: 100, page: 1 });
+  });
+
+  it("rejects invalid limits and page boundaries", () => {
+    for (const limit of ["0", "101", "1.5", "many"]) {
+      expect(() => standardizedPaginationQuerySchema.parse({ limit })).toThrow();
+    }
+    for (const page of ["0", "-1", "1.5", "many"]) {
+      expect(() => standardizedPaginationQuerySchema.parse({ page })).toThrow();
+    }
+  });
+});
 
 function authHeader(userId = USER_ID) {
   const token = signToken({
@@ -215,12 +241,14 @@ describe("list endpoints share one pagination contract", () => {
     it(`${route.name}: rejects a page size over the maximum`, async () => {
       const res = await app.inject({
         method: "GET",
-        url: `${route.url}?limit=${MAX_PAGE_SIZE + 1}`,
+        url: `${route.url}?limit=${
+          (route.name === "group expenses" ? GROUP_LIST_MAX_PAGE_SIZE : MAX_PAGE_SIZE) + 1
+        }`,
         headers: authHeader(),
       });
 
       expect(res.statusCode).toBe(400);
-      expect(res.json().error).toBe("VALIDATION_ERROR");
+      expect(res.json().error.code).toBe("VALIDATION_ERROR");
     });
 
     it(`${route.name}: rejects a malformed cursor`, async () => {
@@ -231,7 +259,7 @@ describe("list endpoints share one pagination contract", () => {
       });
 
       expect(res.statusCode).toBe(400);
-      expect(res.json().error).toBe("INVALID_CURSOR");
+      expect(res.json().error.code).toBe("INVALID_CURSOR");
     });
   }
 });

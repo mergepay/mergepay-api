@@ -180,7 +180,7 @@ describe("AC6: audit logging consistency", () => {
       const res = await app.inject({
         method: "POST",
         url: "/groups/group_1/expenses",
-        headers: authHeader(),
+        headers: { ...authHeader(), "x-idempotency-key": "expense-patched" },
         payload: {
           title: "Dinner",
           amount: "50.0000000",
@@ -199,6 +199,16 @@ describe("AC6: audit logging consistency", () => {
             action: "expense.create",
             entityType: "expense",
             entityId: "exp_1",
+            // Split details are recorded so the entry explains the expense;
+            // the payer is metadata, never the actor.
+            metadata: expect.objectContaining({
+              amount: "50",
+              assetCode: "XLM",
+              assetIssuer: null,
+              payerUserId: userA.id,
+              splitType: "equal",
+              shareCount: 1,
+            }),
           }),
         })
       );
@@ -321,7 +331,7 @@ describe("AC6: audit logging consistency", () => {
       const res = await app.inject({
         method: "POST",
         url: "/groups/group_1/expenses",
-        headers: authHeader(outsider),
+        headers: { ...authHeader(outsider), "x-idempotency-key": "expense-patched" },
         payload: {
           title: "Hack",
           amount: "100.0000000",
@@ -365,12 +375,17 @@ describe("AC6: audit logging consistency", () => {
 
   describe("atomicity — audit failure rolls back mutation", () => {
     it("if auditLog.create throws, the group kick mutation is rolled back", async () => {
+      // The caller's admin membership is read twice — once by the
+      // requireGroupRole preHandler and again by the in-transaction admin
+      // re-check (#700) — then the target's row is read by the handler.
+      const callerAdmin = {
+        groupId: "group_1",
+        userId: userA.id,
+        role: "admin",
+      };
       prisma.groupMember.findUnique
-        .mockResolvedValueOnce({
-          groupId: "group_1",
-          userId: userA.id,
-          role: "admin",
-        })
+        .mockResolvedValueOnce(callerAdmin)
+        .mockResolvedValueOnce(callerAdmin)
         .mockResolvedValueOnce({
           groupId: "group_1",
           userId: userB.id,
@@ -428,7 +443,7 @@ describe("AC6: audit logging consistency", () => {
       await app.inject({
         method: "POST",
         url: "/groups/group_1/expenses",
-        headers: authHeader(),
+        headers: { ...authHeader(), "x-idempotency-key": "expense-patched" },
         payload: {
           title: "Lunch",
           amount: "20.0000000",

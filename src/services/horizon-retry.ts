@@ -18,6 +18,10 @@
  */
 
 import { TimeoutError, TransportError } from "./timeout";
+import {
+  extractHorizonResultCodes,
+  isPermanentHorizonResultCode,
+} from "./horizon-errors";
 
 // ─── Retry policy ───────────────────────────────────────────────────────────
 
@@ -42,6 +46,7 @@ export const HORIZON_RETRY_POLICY: HorizonRetryPolicy = {
 
 // ─── Error classification ───────────────────────────────────────────────────
 
+/** Why a Horizon call failed, in terms of whether retrying could help. */
 export type HorizonErrorCategory = "transient" | "indeterminate" | "permanent";
 
 /**
@@ -50,11 +55,27 @@ export type HorizonErrorCategory = "transient" | "indeterminate" | "permanent";
  * This is more specific than `classifyJobFailure` in job-retry.ts: it uses
  * the typed error classes (`TimeoutError`, `TransportError`) from timeout.ts
  * and Horizon-specific result codes rather than message-string matching.
+ *
+ * @param error - The thrown value: a `TimeoutError`, `TransportError`,
+ *   `AppError`, an Horizon SDK error (with `response.data.extras.result_codes`),
+ *   or anything unrecognized.
+ * @returns `"indeterminate"` for timeouts (the call may or may not have been
+ *   applied), `"transient"` for rate limits, 5xx responses and transport
+ *   faults, `"permanent"` for validation 4xx and for Stellar result codes
+ *   (`tx_*`/`op_*`) that describe the envelope itself as invalid. Unrecognized
+ *   errors fall back to `"transient"` — the bounded `maxAttempts` keeps that
+ *   safe.
  */
 export function classifyHorizonError(error: unknown): HorizonErrorCategory {
   // Typed errors from our timeout wrapper.
   if (error instanceof TimeoutError) return "indeterminate";
-  if (error instanceof TransportError) return "transient";
+  if (error instanceof TransportError) {
+    if (error.cause) {
+      const causeCat = classifyHorizonError(error.cause);
+      if (causeCat === "permanent") return "permanent";
+    }
+    return "transient";
+  }
 
   // AppError from the API layer — read the status code.
   if (error && typeof error === "object" && "statusCode" in error) {
@@ -64,70 +85,42 @@ export function classifyHorizonError(error: unknown): HorizonErrorCategory {
     if (status >= 400) return "permanent";
   }
 
-  // Horizon SDK error shapes — the response body may carry result_codes.
+  // Raw HTTP status on the error itself, in either shape it arrives:
+  // the Horizon SDK rejects with e.response.status, and fetch-shaped
+  // errors carry e.status. Checked before the response body so a 4xx
+  // that happens to carry a result-codes body is still honoured as
+  // "the upstream refused this request" — retrying a 400 identically
+  // only multiplies load and delays the caller's error (issue #531).
+  if (error && typeof error === "object") {
+    const e = error as { response?: { status?: number }; status?: number };
+    const httpStatus = e.response?.status ?? e.status;
+    if (typeof httpStatus === "number") {
+      if (httpStatus === 408) return "transient";
+      if (httpStatus === 429) return "transient";
+      if (httpStatus >= 500) return "transient";
+      if (httpStatus >= 400) return "permanent";
+    }
+  }
+
+  // Ledger result codes, extracted through the same allow-listing helper the
+  // client-facing error mapping uses, so the retry decision and the API
+  // response can never disagree about a code's meaning (#1057).
+  const resultCodes = extractHorizonResultCodes(error);
+  if (resultCodes.some(isPermanentHorizonResultCode)) {
+    return "permanent";
+  }
+
+  // HTTP status on the Horizon response itself.
   const response = extractResponse(error);
-  if (response) {
-    const resultCodes = normalizeResultCodes(response.extras?.result_codes ?? response.result_codes);
-    if (resultCodes.length > 0) {
-      const txCode = resultCodes.find((code) => code.startsWith("tx_"));
-      // These Stellar transaction codes are permanent — the transaction
-      // itself is invalid and retrying with the same envelope won't help.
-      const permanentTxCodes = [
-        "tx_bad_auth",
-        "tx_bad_seq",
-        "tx_insufficient_fee",
-        "tx_too_late",
-        "tx_too_early",
-        "tx_malformed",
-        "tx_not_supported",
-        "tx_failed",
-      ];
-      if (txCode && permanentTxCodes.includes(txCode)) return "permanent";
-
-      // Operation-level errors may be transient (e.g. underfunded can happen
-      // when a concurrent payment consumed the balance).
-      const opCodes = resultCodes.filter((code) => code.startsWith("op_"));
-      const permanentOpCodes = [
-        "op_no_destination",
-        "op_no_trust",
-        "op_not_authorized",
-        "op_line_full",
-        "op_underfunded",
-        "op_src_no_trust",
-        "op_src_not_authorized",
-      ];
-      if (opCodes.some((code: string) => permanentOpCodes.includes(code))) {
-        return "permanent";
-      }
-    }
-
-    // HTTP status on the Horizon response itself.
-    if (typeof response.status === "number") {
-      if (response.status === 429) return "transient";
-      if (response.status >= 500) return "transient";
-      if (response.status >= 400) return "permanent";
-    }
+  if (response && typeof response.status === "number") {
+    if (response.status === 429) return "transient";
+    if (response.status >= 500) return "transient";
+    if (response.status >= 400) return "permanent";
   }
 
   // Fallback: treat as transient to allow one more attempt, but the bounded
   // retry count ensures this never spins indefinitely.
   return "transient";
-}
-
-function normalizeResultCodes(resultCodes: unknown): string[] {
-  if (Array.isArray(resultCodes)) {
-    return resultCodes.filter((code): code is string => typeof code === "string");
-  }
-  if (resultCodes && typeof resultCodes === "object") {
-    const codes = resultCodes as { [key: string]: unknown };
-    const values = [
-      codes.transaction_result_code,
-      ...(Array.isArray(codes.operations) ? codes.operations : []),
-      ...(Array.isArray(codes.operation_results) ? codes.operation_results : []),
-    ];
-    return values.filter((code): code is string => typeof code === "string");
-  }
-  return [];
 }
 
 function extractResponse(
@@ -150,6 +143,12 @@ function extractResponse(
  * The delay doubles each attempt (capped at `maxDelayMs`) and a random
  * jitter of ±`jitterRatio` is applied so a fleet of workers does not
  * retry in lockstep.
+ *
+ * @param attempt - 1-based attempt number that just failed. Values below 1
+ *   or non-finite values return `0` (no delay).
+ * @param policy - Bounds for the curve; defaults to {@link HORIZON_RETRY_POLICY}.
+ * @param random - Random source in `[0, 1)`; injected in tests for determinism.
+ * @returns The delay in milliseconds before the next attempt, never negative.
  */
 export function horizonRetryDelayMs(
   attempt: number,
@@ -176,16 +175,22 @@ export interface RetryResult<T> {
   value: T;
 }
 
+/** Failure shape: the last error seen and how many attempts were made. */
 export interface RetryExhausted {
   ok: false;
   lastError: unknown;
   attempts: number;
 }
 
+/** Either a successful value or the exhausted-failure details — never a throw. */
 export type HorizonRetryOutcome<T> = RetryResult<T> | RetryExhausted;
 
 /**
  * Whether the outcome represents a successful result.
+ *
+ * @param outcome - The value returned by {@link withHorizonRetry}.
+ * @returns `true` when `outcome.ok`; narrows the type to `RetryResult<T>` so
+ *   `outcome.value` is safe to read.
  */
 export function isRetrySuccess<T>(
   outcome: HorizonRetryOutcome<T>
@@ -206,11 +211,18 @@ export function isRetrySuccess<T>(
  * perform ledger checks or other reconciliation before the next attempt.
  *
  * @param fn - The operation to run. Called up to `policy.maxAttempts` times.
- * @param classify - Error classifier. Defaults to `classifyHorizonError`.
- * @param policy - Retry policy. Defaults to `HORIZON_RETRY_POLICY`.
- * @param beforeRetry - Optional hook called before each retry with the error
- *   and attempt number. Return `false` to abort without retrying.
- * @param delay - Injectable delay for testing.
+ * @param options - Optional overrides:
+ *   - `classify` — error classifier, defaults to {@link classifyHorizonError}
+ *   - `policy` — retry policy, defaults to {@link HORIZON_RETRY_POLICY}
+ *   - `beforeRetry` — hook called before each retry with the error and attempt
+ *     number; return `false` to abort without retrying
+ *   - `onRetry` — callback called with the error, failed attempt, and delay
+ *     before each retry
+ *   - `delay` — injectable delay, for tests
+ * @returns A {@link HorizonRetryOutcome} — `{ ok: true, value }` on success,
+ *   `{ ok: false, lastError, attempts }` when a permanent error, an aborted
+ *   `beforeRetry`, or the attempt budget stops the loop. Never throws for a
+ *   classified error; use {@link isRetrySuccess} to narrow the result.
  */
 export async function withHorizonRetry<T>(
   fn: () => Promise<T>,
@@ -218,6 +230,7 @@ export async function withHorizonRetry<T>(
     classify?: (error: unknown) => HorizonErrorCategory;
     policy?: HorizonRetryPolicy;
     beforeRetry?: (error: unknown, attempt: number) => Promise<boolean | void>;
+    onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
     delay?: (ms: number) => Promise<void>;
   } = {}
 ): Promise<HorizonRetryOutcome<T>> {
@@ -225,6 +238,7 @@ export async function withHorizonRetry<T>(
     classify = classifyHorizonError,
     policy = HORIZON_RETRY_POLICY,
     beforeRetry,
+    onRetry,
     delay = defaultDelay,
   } = options;
 
@@ -259,6 +273,7 @@ export async function withHorizonRetry<T>(
 
       // Backoff with jitter.
       const delayMs = horizonRetryDelayMs(attempt, policy);
+      onRetry?.(error, attempt, delayMs);
       await delay(delayMs);
     }
   }
@@ -268,4 +283,37 @@ export async function withHorizonRetry<T>(
 
 function defaultDelay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Execute a Horizon operation with exponential backoff retry handling.
+ * Throws immediately on permanent errors (client 4xx, tx_bad_auth, etc.).
+ * Retries on transient errors (429, 5xx, timeouts) up to maxAttempts.
+ */
+export async function executeWithHorizonExponentialBackoff<T>(
+  operation: string,
+  fn: () => Promise<T>,
+  options: {
+    policy?: Partial<HorizonRetryPolicy>;
+    onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
+    delay?: (ms: number) => Promise<void>;
+  } = {}
+): Promise<T> {
+  const mergedPolicy: HorizonRetryPolicy = {
+    ...HORIZON_RETRY_POLICY,
+    ...options.policy,
+  };
+
+  const outcome = await withHorizonRetry(fn, {
+    classify: classifyHorizonError,
+    policy: mergedPolicy,
+    onRetry: options.onRetry,
+    delay: options.delay,
+  });
+
+  if (isRetrySuccess(outcome)) {
+    return outcome.value;
+  }
+
+  throw outcome.lastError;
 }

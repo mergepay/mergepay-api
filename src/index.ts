@@ -1,6 +1,10 @@
 import { buildApp } from "./app";
 import { config, env } from "./config";
 import { prisma } from "./db";
+import { connectWithRetry } from "./lib/db-connect";
+import { createGracefulShutdown } from "./lib/graceful-shutdown";
+import { runStartupMigrationCheck } from "./lib/startup-migration-check";
+import { preloadSep10SigningKey } from "./services/auth-health";
 
 async function main() {
   // Config validation already happened at module load time in config.ts
@@ -10,36 +14,47 @@ async function main() {
     process.exit(1);
   }
 
+  // Derive the SEP-10 signing key once, before the app accepts traffic: a
+  // malformed SEP10_SIGNING_SECRET fails the boot instead of the first login,
+  // and every challenge/verification reuses the memoized keypair (issue #1033).
+  // The public key is not secret — it is published in stellar.toml.
+  const sep10ServerPublicKey = preloadSep10SigningKey();
+
   const app = await buildApp();
+  app.log.info({ sep10ServerPublicKey }, "SEP-10 signing key loaded");
 
-  let shutdownStarted = false;
-  const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
-    if (shutdownStarted) {
-      return;
-    }
-    shutdownStarted = true;
+  // Wait for the database before accepting traffic, so a container that
+  // starts ahead of PostgreSQL doesn't serve failing requests or crash-loop.
+  try {
+    await connectWithRetry(prisma, { logger: app.log });
+  } catch {
+    await app.close();
+    process.exit(1);
+  }
 
-    const timeoutMs = config.SHUTDOWN_TIMEOUT_MS;
-    const timeoutHandle = setTimeout(() => {
-      app.log.error({ signal, timeoutMs }, "shutdown timed out, forcing exit");
-      process.exit(1);
-    }, timeoutMs);
+  // Verify migration health after the connection is live but before the port
+  // opens. A pending or drifted schema causes process.exit(1) so a bad deploy
+  // is caught here rather than during the first request (#1140).
+  try {
+    await runStartupMigrationCheck({ databaseUrl: env.DATABASE_URL, logger: app.log });
+  } catch (err) {
+    app.log.error({ err }, "startup migration check failed; exiting");
+    await app.close();
+    process.exit(1);
+  }
 
-    try {
-      app.log.info({ signal, timeoutMs }, "shutting down");
-      await app.close();
-      await prisma.$disconnect();
-      app.log.info({ signal }, "shutdown complete");
-    } catch (error) {
-      app.log.error({ err: error, signal }, "shutdown failed");
-      throw error;
-    } finally {
-      clearTimeout(timeoutHandle);
-      process.exit(0);
-    }
-  };
-  process.once("SIGINT", () => void shutdown("SIGINT"));
-  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  createGracefulShutdown({
+    logger: app.log,
+    timeoutMs: config.SHUTDOWN_TIMEOUT_MS,
+    close: async (signal) => {
+      try {
+        await app.close();
+      } finally {
+        await prisma.$disconnect();
+        app.log.info({ signal }, "database disconnected");
+      }
+    },
+  });
 
   try {
     await app.listen({ port: config.PORT, host: "0.0.0.0" });

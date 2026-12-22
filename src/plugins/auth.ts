@@ -1,122 +1,180 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import fp from "fastify-plugin";
-import jwt, { TokenExpiredError } from "jsonwebtoken";
 import { z } from "zod";
-import { config } from "../config";
-import { Errors } from "../errors";
+import { AppError, Errors } from "../errors";
+import { verifyToken } from "../services/jwt";
+import type { AuthUser } from "../services/jwt";
+import { authenticateChallenge, classifySep10Error, type VerifiedChallenge } from "../services/auth";
+import { assertSep10TransactionEnvelope } from "../validations/sep10";
 
-/**
- * Minimum remaining lifetime (seconds) a JWT must have when presented.
- * Tokens whose `exp` claim is closer than this margin to the current clock
- * are rejected as near-expired.
+/*
+ * The JWT utilities live in src/services/jwt.ts (issue #421) and the unified auth
+ * service in src/services/auth.ts (issue #885). They are re-exported here so this
+ * plugin stays the single import point the routes and tests have always used, while
+ * the crypto itself remains unit-testable without building a Fastify instance.
  */
-const TOKEN_EXPIRY_MARGIN_SECONDS = config.TOKEN_EXPIRY_MARGIN_SECONDS ?? 30;
-
-export interface AuthUser {
-  id: string;
-  stellarPublicKey: string;
-}
+export { signToken, verifyToken, inspectTokenExpiry } from "../services/jwt";
+export { authenticateChallenge, buildChallenge, verifyChallenge, classifySep10Error } from "../services/auth";
+export type { AuthUser, TokenExpiryStatus } from "../services/jwt";
+export type { VerifiedChallenge } from "../services/auth";
 
 declare module "fastify" {
   interface FastifyRequest {
     user?: AuthUser;
+    sep10Account?: string;
+    sep10Challenge?: VerifiedChallenge;
   }
   interface FastifyInstance {
     authenticate: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+    authenticateSep10: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   }
-}
-
-const JWT_ALGORITHM = "HS256" as const;
-
-export function signToken(user: AuthUser): string {
-  return jwt.sign(
-    { sub: user.id, pk: user.stellarPublicKey },
-    config.JWT_SECRET,
-    {
-      algorithm: JWT_ALGORITHM,
-      expiresIn: config.jwtExpiresIn,
-      issuer: config.JWT_ISSUER,
-      audience: config.JWT_AUDIENCE,
-    }
-  );
 }
 
 /**
- * Verify a bearer token and return the account it was issued for.
- *
- * Enforces algorithm, issuer, audience, and expiration in addition to the
- * signature so a token minted for a different environment/audience (or
- * signed with a different algorithm) is rejected outright, and validates the
- * claim shape so a malformed/tampered payload can't be coerced into
- * authenticating as an arbitrary account.
- *
- * Rejections are classified so the client can pick the right remedy (see
- * #16): an expired token is `TOKEN_EXPIRED` — the credential was once good
- * and the session can be refreshed or re-established via SEP-10 — while
- * anything unverifiable (malformed JWT, wrong signature, wrong issuer or
- * audience, not-yet-valid, missing claims) is `INVALID_TOKEN`. Only the
- * coarse code is returned; the underlying jsonwebtoken error text is never
- * echoed, because it can leak which claim mismatched.
+ * `Bearer <token68>` (RFC 6750 §2.1): the scheme, exactly one space, and one
+ * token with no further parts. The scheme is matched case-sensitively, as the
+ * rate limiter's identity key (src/plugins/rate-limit.ts) is — a spelling one
+ * accepted and the other did not would move an authenticated caller out of its
+ * per-user bucket.
  */
-export function verifyToken(token: string): AuthUser {
-  let decoded: jwt.JwtPayload;
-  try {
-    decoded = jwt.verify(token, config.JWT_SECRET, {
-      algorithms: [JWT_ALGORITHM],
-      issuer: config.JWT_ISSUER,
-      audience: config.JWT_AUDIENCE,
-    }) as jwt.JwtPayload;
-  } catch (error) {
-    // TokenExpiredError means the signature and claims were fine and only
-    // the lifetime ran out; every other jsonwebtoken error (JsonWebTokenError,
-    // NotBeforeError, …) is a credential that never was or is not yet valid.
-    if (error instanceof TokenExpiredError) {
-      throw Errors.tokenExpired();
-    }
-    throw Errors.invalidToken();
-  }
-
-  if (typeof decoded.exp !== "number" || !Number.isFinite(decoded.exp)) {
-    throw Errors.invalidToken("Token is missing required expiry claim");
-  }
-
-  // Reject tokens that are too close to expiry: even though the SDK's own
-  // check would still accept them within this margin, a token forged or
-  // replayed moments before expiry should never grant a session. This is
-  // still an expiry outcome for the client — the remedy is to re-authenticate
-  // — so it reports TOKEN_EXPIRED rather than INVALID_TOKEN.
-  const remainingSeconds = decoded.exp - Math.floor(Date.now() / 1000);
-  if (remainingSeconds < TOKEN_EXPIRY_MARGIN_SECONDS) {
-    throw Errors.tokenExpired("Token is near expiry");
-  }
-
-  const { sub, pk } = decoded;
-  if (typeof sub !== "string" || !sub || typeof pk !== "string" || !pk) {
-    throw Errors.invalidToken("Token is missing required session claims");
-  }
-
-  return { id: sub, stellarPublicKey: pk };
-}
-
 const authorizationHeaderSchema = z
   .string()
-  .regex(/^Bearer\s+\S+$/, "Authorization must use the Bearer scheme");
+  .regex(/^Bearer [A-Za-z0-9\-._~+/]+=*$/, "Authorization must be 'Bearer <token>'");
 
+/**
+ * Authenticate a request from its `Authorization` header.
+ *
+ * Each failure has its own stable code so clients can branch without parsing
+ * messages: MISSING_TOKEN (no header), MALFORMED_TOKEN (not `Bearer <token>`,
+ * or not a JWT), and from `verifyToken` TOKEN_EXPIRED / INVALID_TOKEN. All are
+ * 401s carrying an RFC 6750 `WWW-Authenticate` challenge (set by the error
+ * handler). The JWT library's own error text is never echoed back.
+ *
+ * Emits structured warning logs via pino without leaking sensitive tokens or keys (#802).
+ */
 async function authenticate(req: FastifyRequest, _reply: FastifyReply) {
-  const parsedHeader = authorizationHeaderSchema.safeParse(req.headers.authorization);
-  if (!parsedHeader.success) {
-    throw Errors.unauthorized();
+  const header = req.headers.authorization;
+  if (header === undefined || header.trim() === "") {
+    req.log.warn(
+      { authFailure: "missing_token", ip: req.ip, path: req.url, method: req.method },
+      "Authentication failed: missing authorization header"
+    );
+    throw Errors.missingToken();
   }
 
-  // verifyToken raises the specific 401 the caller should act on —
-  // TOKEN_EXPIRED with a re-authentication hint, INVALID_TOKEN for anything
-  // unverifiable — so those AppErrors must reach the error handler unmodified.
-  const token = parsedHeader.data.slice("Bearer ".length).trim();
-  req.user = verifyToken(token);
+  // Handle SEP10 challenge scheme if presented in Authorization header
+  if (header.startsWith("SEP10 ") || header.startsWith("sep10 ")) {
+    const xdr = header.slice(6).trim();
+    if (!xdr) {
+      req.log.warn(
+        { authFailure: "malformed_sep10_header", ip: req.ip, path: req.url, method: req.method },
+        "Authentication failed: empty SEP-10 transaction XDR in header"
+      );
+      throw Errors.malformedToken("Authorization header must contain valid SEP-10 transaction XDR");
+    }
+    try {
+      assertSep10TransactionEnvelope(xdr);
+      const verified = await authenticateChallenge(xdr);
+      req.sep10Account = verified.account;
+      req.sep10Challenge = verified;
+      req.user = { id: verified.account, stellarPublicKey: verified.account };
+      return;
+    } catch (err) {
+      const classified = classifySep10Error(err);
+      req.log.warn(
+        {
+          authFailure: "sep10_challenge_invalid",
+          errorCode: classified.code,
+          errorMessage: classified.message,
+          ip: req.ip,
+          path: req.url,
+          method: req.method,
+        },
+        "Authentication failed: invalid SEP-10 challenge"
+      );
+      throw classified;
+    }
+  }
+
+  const parsedHeader = authorizationHeaderSchema.safeParse(header);
+  if (!parsedHeader.success) {
+    req.log.warn(
+      { authFailure: "malformed_token", ip: req.ip, path: req.url, method: req.method },
+      "Authentication failed: malformed Bearer authorization header"
+    );
+    throw Errors.malformedToken("Authorization header must be of the form 'Bearer <token>'");
+  }
+
+  try {
+    req.user = verifyToken(parsedHeader.data.slice("Bearer ".length));
+  } catch (err) {
+    const classified = err instanceof AppError ? err : Errors.invalidToken();
+    req.log.warn(
+      {
+        authFailure: classified.code.toLowerCase(),
+        errorCode: classified.code,
+        errorMessage: classified.message,
+        ip: req.ip,
+        path: req.url,
+        method: req.method,
+      },
+      `Authentication failed: ${classified.code === "TOKEN_EXPIRED" ? "session token expired" : "invalid token"}`
+    );
+    throw classified;
+  }
+}
+
+/**
+ * Dedicated Fastify hook for verifying SEP-10 challenge transactions directly.
+ * Accepts challenge XDR via X-SEP10-Challenge header, Authorization: SEP10 <xdr>,
+ * or request body transaction field.
+ */
+async function authenticateSep10(req: FastifyRequest, _reply: FastifyReply) {
+  const header = req.headers.authorization;
+  const challengeHeader = req.headers["x-sep10-challenge"] as string | undefined;
+
+  let xdr = challengeHeader;
+  if (!xdr && header && (header.startsWith("SEP10 ") || header.startsWith("sep10 "))) {
+    xdr = header.slice(6).trim();
+  }
+  if (!xdr && req.body && typeof req.body === "object" && "transaction" in req.body) {
+    xdr = (req.body as { transaction: string }).transaction;
+  }
+
+  if (!xdr || typeof xdr !== "string" || xdr.trim() === "") {
+    req.log.warn(
+      { authFailure: "missing_challenge", ip: req.ip, path: req.url, method: req.method },
+      "SEP-10 authentication failed: missing challenge transaction"
+    );
+    throw Errors.badRequest("missing_challenge", "SEP-10 challenge transaction is required");
+  }
+
+  try {
+    assertSep10TransactionEnvelope(xdr.trim());
+    const verified = await authenticateChallenge(xdr.trim());
+    req.sep10Account = verified.account;
+    req.sep10Challenge = verified;
+    req.user = { id: verified.account, stellarPublicKey: verified.account };
+  } catch (err) {
+    const classified = classifySep10Error(err);
+    req.log.warn(
+      {
+        authFailure: classified.code.toLowerCase(),
+        errorCode: classified.code,
+        errorMessage: classified.message,
+        ip: req.ip,
+        path: req.url,
+        method: req.method,
+      },
+      `SEP-10 authentication failed: ${classified.message}`
+    );
+    throw classified;
+  }
 }
 
 export default fp(async function authPlugin(app: FastifyInstance) {
   app.decorate("authenticate", authenticate);
+  app.decorate("authenticateSep10", authenticateSep10);
 });
 
 /** Read the authenticated user or throw 401. */

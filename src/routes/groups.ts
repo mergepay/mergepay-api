@@ -6,9 +6,12 @@ import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
 import { requireMembership, requireAdmin } from "../services/access";
+import { groupMembership, requireGroupAdmin, requireGroupMember } from "../middleware";
+import { validateRequest } from "../middleware/validate-request";
 import { stellar } from "../services/stellar";
 import { inviteCode } from "../services/codes";
-import { ADMIN_AUDIT_ACTIONS, auditTx } from "../services/audit";
+import { auditGroupMemberActionTx, auditTx, logActionTx } from "../services/audit";
+import { rateLimited } from "../lib/rate-limit";
 import { AuditAction } from "../services/audit-actions";
 import {
   serializeGroup,
@@ -17,17 +20,47 @@ import {
   serializeMember,
 } from "../serializers";
 import {
+  createGroupSchema,
+  updateGroupSchema,
+  directInviteSchema,
+  legacyInviteSchema,
+  joinGroupSchema,
+  memberRoleSchema,
+  changeMemberRoleSchema,
+  groupParamsSchema,
+  groupMemberParamsSchema,
+  groupListQuerySchema,
+  groupMemberListQuerySchema,
+  recalculateGroupBalanceQuerySchema,
+  recalculateGroupBalanceBodySchema,
+  type RecalculateGroupBalanceQuery,
+  type RecalculateGroupBalanceBody,
+  type MemberRoleInput,
+  type ChangeMemberRoleInput,
+} from "../schemas/groups";
+import {
   groupPrimaryAsset,
   loadGroupBalances,
 } from "../services/group-balances";
+import { recalculateGroupBalances, removeGroupMember } from "../services/groups";
+import { composeWhere } from "../schemas/common";
 import {
   buildPage,
   encodeCursor,
-  decodeCursor,
-  paginationQuerySchema,
+  encodeMemberCursor,
+  requireMemberCursor,
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
+import {
+  openApiBody,
+  openApiErrorResponses,
+  openApiIdParams,
+  openApiOkResponse,
+  openApiQuery,
+  openApiResponse,
+  openApiSchemaRef,
+} from "../lib/openapi";
 
 const GROUP_BALANCE_CACHE_TTL_MS = 30_000;
 const groupBalanceCache = new Map<string, { expiresAt: number; balances: { asset: "XLM" | "USDC"; balance: string }[] }>();
@@ -36,18 +69,60 @@ export function clearGroupBalanceCache(): void {
   groupBalanceCache.clear();
 }
 
+/*
+ * Request schemas shared by the handlers (for validation) and the route
+ * OpenAPI annotations (for documentation). The strict bodies, params, and
+ * role rules live in src/schemas/groups.ts (issue #707) — this file binds
+ * them to the routes rather than re-declaring the shapes, so the documented
+ * shape and the enforced shape are the same objects and cannot drift.
+ */
+
+/**
+ * Documentation-only body schema for `POST /groups/:id/invite`, which accepts
+ * either a Stellar public key or the legacy `maxUses`/`expiresInHours` pair
+ * (and an empty body). A single permissive schema documents both branches
+ * without letting Fastify's request validation reject one of them — the
+ * handler still enforces each branch with its own strict schema below.
+ */
+const inviteBodyDocSchema = z
+  .object({
+    publicKey: stellarAccountIdSchema.optional(),
+    maxUses: z.number().int().min(1).optional(),
+    expiresInHours: z.number().int().min(1).optional(),
+  });
+
+/** Documentation-only body for `PATCH /groups/:id` (the strict one is `updateGroupSchema`). */
+const updateGroupDocSchema = z
+  .object({
+    name: z.string().optional(),
+    description: z.string().nullable().optional(),
+  });
+
 export default async function groupRoutes(app: FastifyInstance) {
   app.addHook("preHandler", app.authenticate);
 
   // -- create -----------------------------------------------------------------
-  app.post("/groups", { config: { rateLimit: { max: config.RATE_LIMIT_GROUP, timeWindow: "1 minute" } } }, async (req) => {
+  app.post(
+    "/groups",
+    {
+      ...rateLimited("groupCreate"),
+      schema: {
+        tags: ["Groups"],
+        summary: "Create a group",
+        description:
+          "Creates a group owned by the caller, who is added to it as its first admin. 409 if a unique constraint rejects the write (e.g. a duplicate first membership).",
+        body: {
+          ...openApiBody(createGroupSchema),
+        },
+        response: {
+          ...openApiResponse({ group: openApiSchemaRef("Group") }, ["group"]),
+          ...openApiErrorResponses(400, 401, 409),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const body = z
-      .object({
-        name: z.string().min(1).max(60),
-        description: z.string().max(280).optional(),
-      })
-      .parse(req.body);
+    const body = createGroupSchema.parse(req.body);
 
     const group = await prisma.$transaction(async (tx) => {
       const created = await tx.group.create({
@@ -58,11 +133,16 @@ export default async function groupRoutes(app: FastifyInstance) {
           members: { create: { userId: auth.id, role: "admin" } },
         },
       });
-      await auditTx(tx, {
-        userId: auth.id,
-        action: "group.create",
-        entityType: "group",
-        entityId: created.id,
+req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "Audit: group created");
+      await logActionTx(tx, {
+        correlationId: req.id,
+        actorId: auth.id,
+        groupId: created.id,
+        actorType: "user",
+        action: AuditAction.GROUP_CREATE,
+        resourceType: "group",
+        resourceId: created.id,
+        outcome: "success",
         metadata: { name: body.name },
       });
       return created;
@@ -76,9 +156,48 @@ export default async function groupRoutes(app: FastifyInstance) {
   // list would scale that work with a user's group count. Membership rows are
   // ordered by `joinedAt`, which is this resource's creation timestamp, so the
   // shared cursor helpers are given that field as `createdAt`.
-  app.get("/groups", async (req) => {
+  app.get(
+    "/groups",
+    {
+      schema: {
+        tags: ["Groups"],
+        summary: "List the caller's groups",
+        description:
+          "Returns the groups the caller belongs to, each with a member count and the caller's net balance. Keyset-paginated.",
+        querystring: openApiQuery({
+          limit: { type: "string", description: "Page size." },
+          cursor: {
+            type: "string",
+            description: "Opaque continuation token from `meta.nextCursor`.",
+          },
+          order: { type: "string", description: "`asc` or `desc` (default)." },
+        }),
+        response: {
+          ...openApiResponse(
+            {
+              groups: {
+                type: "array",
+                items: openApiSchemaRef("Group"),
+              },
+              meta: { type: "object", additionalProperties: true },
+            },
+            ["groups", "meta"]
+          ),
+          ...openApiErrorResponses(400, 401),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { cursor, limit, order } = paginationQuerySchema.parse(req.query ?? {});
+    const {
+      cursor,
+      limit,
+      order,
+      role,
+      archived,
+      treasuryEnabled,
+      createdByUserId,
+    } = groupListQuerySchema.parse(req.query ?? {});
     const position = requireCursor(cursor);
 
     const cursorScope = position
@@ -93,8 +212,17 @@ export default async function groupRoutes(app: FastifyInstance) {
         }
       : {};
 
+    const filters = [
+      { userId: auth.id },
+      ...(role ? [{ role }] : []),
+      ...(archived === undefined ? [] : [{ group: { archived } }]),
+      ...(treasuryEnabled === undefined ? [] : [{ group: { treasuryEnabled } }]),
+      ...(createdByUserId ? [{ group: { createdByUserId } }] : []),
+    ];
+    const where = composeWhere(filters, cursorScope);
+
     const memberships = await prisma.groupMember.findMany({
-      where: { userId: auth.id, ...cursorScope },
+      where,
       include: { group: { include: { _count: { select: { members: true } } } } },
       orderBy: [{ joinedAt: order }, { id: order }],
       take: takeForPage(limit),
@@ -114,7 +242,7 @@ export default async function groupRoutes(app: FastifyInstance) {
           balances.find((b) => b.userId === auth.id)?.net ?? "0";
         return {
           ...serializeGroup(m.group),
-          memberCount: (m.group as any)._count.members,
+          memberCount: m.group._count.members,
           yourNet,
           netAssetCode: asset.assetCode,
         };
@@ -125,10 +253,39 @@ export default async function groupRoutes(app: FastifyInstance) {
   });
 
   // -- on-chain balance -------------------------------------------------------
-  app.get("/groups/:id/balance", async (req) => {
-    const auth = requireUser(req);
-    const { id } = z.object({ id: z.string().min(1).max(64) }).parse(req.params);
-    await requireMembership(id, auth.id);
+  app.get(
+    "/groups/:id/balance",
+    {
+      preHandler: requireGroupMember({ param: "id" }),
+      schema: {
+        tags: ["Groups"],
+        summary: "Get a group's on-chain treasury balances",
+        description:
+          "Returns the XLM and configured stable-asset balances held by the group's treasury account. Cached briefly.",
+        params: openApiIdParams(),
+        response: {
+          ...openApiResponse(
+            {
+              balances: {
+                type: "array",
+                items: {
+                  type: "object",
+                  additionalProperties: true,
+                  properties: {
+                    asset: { type: "string", enum: ["XLM", "USDC"] },
+                    balance: { type: "string" },
+                  },
+                },
+              },
+            },
+            ["balances"]
+          ),
+          ...openApiErrorResponses(401, 403),
+        },
+      },
+    },
+    async (req) => {
+    const { id } = groupParamsSchema.parse(req.params);
 
     const cached = groupBalanceCache.get(id);
     if (cached && cached.expiresAt > Date.now()) {
@@ -167,63 +324,278 @@ export default async function groupRoutes(app: FastifyInstance) {
     return { balances };
   });
 
+  // -- recalculate balances (admin-only, issue #1276) -------------------------
+  app.post(
+    "/groups/:id/balance/recalculate",
+    {
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({
+          params: groupParamsSchema,
+          query: recalculateGroupBalanceQuerySchema,
+          body: recalculateGroupBalanceBodySchema.optional(),
+        }),
+      ],
+      schema: {
+        tags: ["Groups"],
+        summary: "Recalculate group expense balances",
+        description:
+          "Admin-only. Recomputes per-asset member net balances and settlement suggestions inside a transaction, verifies exact stroop zero-sum consistency, clears cached treasury balances, and writes a `group.balance_recalc` audit entry.",
+        params: openApiIdParams(),
+        querystring: openApiQuery({
+          asset: {
+            type: "string",
+            description: "Optional currency filter (`XLM` or `USDC`).",
+          },
+          includeInactiveMembers: {
+            type: "string",
+            description:
+              "When `true`, include non-active/former members with historical ledger entries.",
+          },
+        }),
+        response: {
+          ...openApiResponse(
+            {
+              groupId: { type: "string" },
+              recalculatedAt: { type: "string" },
+              asset: { type: "string" },
+              includeInactiveMembers: { type: "boolean" },
+              memberCount: { type: "number" },
+              expenseCount: { type: "number" },
+              settlementCount: { type: "number" },
+              zeroSumVerified: { type: "boolean" },
+              assetBalances: {
+                type: "array",
+                items: { type: "object", additionalProperties: true },
+              },
+            },
+            [
+              "groupId",
+              "recalculatedAt",
+              "asset",
+              "includeInactiveMembers",
+              "memberCount",
+              "expenseCount",
+              "settlementCount",
+              "zeroSumVerified",
+              "assetBalances",
+            ]
+          ),
+          ...openApiErrorResponses(400, 401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
+      const auth = requireUser(req);
+      const { id } = req.params as { id: string };
+      const query = req.query as RecalculateGroupBalanceQuery;
+      const body = (req.body ?? {}) as RecalculateGroupBalanceBody;
+
+      const result = await recalculateGroupBalances({
+        actorUserId: auth.id,
+        groupId: id,
+        asset: body.asset ?? query.asset,
+        includeInactiveMembers:
+          body.includeInactiveMembers ?? query.includeInactiveMembers,
+        reason: body.reason,
+        correlationId: req.id,
+      });
+
+      groupBalanceCache.delete(id);
+      return result;
+    }
+  );
+
   // -- detail -----------------------------------------------------------------
-  app.get("/groups/:id", async (req) => {
-    const auth = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
-    const { cursor, limit } = paginationQuerySchema.parse(req.query ?? {});
-    const ctx = await requireMembership(id, auth.id);
+  app.get(
+    "/groups/:id",
+    {
+      preHandler: requireGroupMember({ param: "id" }),
+      schema: {
+        tags: ["Groups"],
+        summary: "Get a group's detail and members",
+        description:
+          "Returns the group, a page of its members, the caller's role, and pagination metadata.",
+        params: openApiIdParams(),
+        querystring: openApiQuery({
+          limit: { type: "string", description: "Member page size." },
+          cursor: {
+            type: "string",
+            description: "Opaque member continuation token from `meta.nextCursor`.",
+          },
+          order: { type: "string", description: "`asc` or `desc` (default)." },
+        }),
+        response: {
+          ...openApiResponse(
+            {
+              group: openApiSchemaRef("Group"),
+              members: {
+                type: "array",
+                items: { type: "object", additionalProperties: true },
+              },
+              yourRole: { type: "string" },
+              meta: { type: "object", additionalProperties: true },
+            },
+            ["group", "members", "yourRole", "meta"]
+          ),
+          ...openApiErrorResponses(400, 401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
+    const { id } = groupParamsSchema.parse(req.params);
+    const { cursor, limit, order, role, userId, search } = groupMemberListQuerySchema.parse(
+      req.query ?? {}
+    );
+    const position = requireMemberCursor(cursor);
+    const ctx = groupMembership(req);
 
     const group = await prisma.group.findUnique({ where: { id } });
     if (!group) throw Errors.notFound("Group not found");
 
-    let decodedCursor = null;
-    if (cursor) {
-      decodedCursor = decodeCursor(cursor);
-      if (!decodedCursor) {
-        throw Errors.badRequest("invalid_cursor", "The provided cursor is invalid");
-      }
-    }
-
-    const members = await prisma.groupMember.findMany({
-      where: {
-        groupId: id,
-        ...(decodedCursor && {
+    const comparator = order === "asc" ? "gt" : "lt";
+    const cursorScope = position
+      ? {
           OR: [
-            { joinedAt: { gt: decodedCursor.createdAt } },
+            { user: { displayName: { [comparator]: position.displayName } } },
             {
-              joinedAt: decodedCursor.createdAt,
-              id: { gt: decodedCursor.id },
+              user: { displayName: position.displayName },
+              id: { [comparator]: position.id },
             },
           ],
-        }),
-      },
+        }
+      : {};
+
+    const filters = [
+      { groupId: id },
+      ...(role ? [{ role }] : []),
+      ...(userId ? [{ userId }] : []),
+      ...(search
+        ? [{ user: { displayName: { contains: search, mode: "insensitive" as const } } }]
+        : []),
+    ];
+    const where = composeWhere(filters, cursorScope);
+
+    const members = await prisma.groupMember.findMany({
+      where,
       include: { user: true },
-      orderBy: [{ joinedAt: "asc" }, { id: "asc" }],
-      take: limit + 1,
+      orderBy: [{ user: { displayName: order } }, { id: order }],
+      take: takeForPage(limit),
     });
 
     const hasMore = members.length > limit;
     const results = hasMore ? members.slice(0, limit) : members;
-    const nextCursor = hasMore
-      ? encodeCursor(
-          results[results.length - 1].joinedAt,
-          results[results.length - 1].id
-        )
+    const last = results[results.length - 1];
+    const nextCursor = hasMore && last
+      ? encodeMemberCursor(last.user.displayName, last.id)
       : null;
 
     return {
       group: serializeGroup(group),
       members: results.map(serializeMember),
       yourRole: ctx.role,
-      meta: { nextCursor, hasMore },
+      meta: { nextCursor, hasMore, limit, order },
     };
   });
 
-  // -- invite (by public key or invite code) ---------------------------------
-  app.post("/groups/:id/invite", async (req, reply) => {
+  // -- update (metadata) ------------------------------------------------------
+  //
+  // The request body is validated by `updateGroupSchema` before any
+  // authorization work runs, so a malformed payload is a 400 regardless of
+  // who sent it. Treasury fields are deliberately absent from the schema:
+  // rotating the treasury account is the treasury-enable route's job, with
+  // its own funding checks and audit action, and a metadata update must not
+  // be able to touch signing configuration.
+  app.patch(
+    "/groups/:id",
+    {
+      // Strict: settings may only be changed by an admin of a *live* group
+      // (archived groups are read-only, issue #648).
+      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      schema: {
+        tags: ["Groups"],
+        summary: "Update a group",
+        description:
+          "Admin-only. Updates the group's name and/or description. Treasury configuration is managed on its own endpoint and cannot be changed here.",
+        params: openApiIdParams(),
+        body: {
+          ...openApiBody(updateGroupDocSchema),
+        },
+        response: {
+          ...openApiResponse({ group: openApiSchemaRef("Group") }, ["group"]),
+          ...openApiErrorResponses(400, 401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const { id } = groupParamsSchema.parse(req.params);
+    // Strict parse: unknown keys (including treasury fields) are a 400.
+    const body = updateGroupSchema.parse(req.body);
+
+    const group = await prisma.$transaction(async (tx) => {
+      await requireAdmin(id, auth.id, tx);
+      const updated = await tx.group.update({
+        where: { id },
+        data: {
+          ...(body.name !== undefined && { name: body.name }),
+          ...(body.description !== undefined && { description: body.description }),
+        },
+      });
+      await auditTx(tx, {
+        correlationId: req.id,
+        userId: auth.id,
+        groupId: id,
+        action: "group.update",
+        entityType: "group",
+        entityId: id,
+        metadata: {
+          ...(body.name !== undefined && { name: body.name }),
+          ...(body.description !== undefined && { description: body.description }),
+        },
+      });
+      return updated;
+    });
+    return { group: serializeGroup(group) };
+  });
+
+  // -- invite (by public key or invite code) ---------------------------------
+  app.post(
+    "/groups/:id/invite",
+    {
+      ...rateLimited("groupInvite"),
+      // Strict: adding members to an archived group would reopen a closed
+      // group, so invitations require an admin of a live group.
+      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      schema: {
+        tags: ["Groups"],
+        summary: "Invite a user to a group",
+        description:
+          "Admin-only. With `publicKey`, creates a direct invitation for that Stellar account (201). Otherwise mints a legacy invite code (200).",
+        params: openApiIdParams(),
+        body: {
+          ...openApiBody(inviteBodyDocSchema),
+        },
+        response: {
+          200: {
+            description: "Invite code created",
+            type: "object",
+            additionalProperties: true,
+            properties: { invite: { type: "object", additionalProperties: true, example: { code: "ABCD2345", maxUses: 10 } } },
+          },
+          201: {
+            description: "Direct invitation created",
+            type: "object",
+            additionalProperties: true,
+            properties: { invitation: { type: "object", additionalProperties: true, example: { id: "inv_123", status: "PENDING", inviteePublicKey: "GABC...XYZ" } } },
+          },
+          ...openApiErrorResponses(400, 401, 403, 404, 409),
+        },
+      },
+    },
+    async (req, reply) => {
+    const auth = requireUser(req);
+    const { id } = groupParamsSchema.parse(req.params);
 
     // Direct invitation by Stellar public key
     if (
@@ -231,11 +603,7 @@ export default async function groupRoutes(app: FastifyInstance) {
       req.body &&
       "publicKey" in req.body
     ) {
-      const body = z
-        .object({
-          publicKey: stellarAccountIdSchema,
-        })
-        .parse(req.body);
+      const body = directInviteSchema.parse(req.body);
 
       // The admin check and the invitation write happen inside one
       // transaction so a concurrent demotion/removal of `auth.id` between
@@ -286,11 +654,13 @@ export default async function groupRoutes(app: FastifyInstance) {
         });
 
         await auditTx(tx, {
+        correlationId: req.id,
           userId: auth.id,
+          groupId: id,
           action: "group.invite",
           entityType: "invitation",
           entityId: created.id,
-          metadata: { groupId: id, inviteePublicKey: body.publicKey },
+          metadata: { inviteePublicKey: body.publicKey },
         });
 
         return created;
@@ -300,12 +670,7 @@ export default async function groupRoutes(app: FastifyInstance) {
     }
 
     // Legacy invite code generation
-    const body = z
-      .object({
-        maxUses: z.number().int().positive().optional(),
-        expiresInHours: z.number().int().positive().optional(),
-      })
-      .parse(req.body ?? {});
+    const body = legacyInviteSchema.parse(req.body ?? {});
 
     const expiresAt = body.expiresInHours
       ? new Date(Date.now() + body.expiresInHours * 3600_000)
@@ -323,11 +688,12 @@ export default async function groupRoutes(app: FastifyInstance) {
         },
       });
       await auditTx(tx, {
+        correlationId: req.id,
         userId: auth.id,
+        groupId: id,
         action: "group.invite_code_create",
         entityType: "invite",
         entityId: created.id,
-        metadata: { groupId: id },
       });
       return created;
     });
@@ -335,9 +701,32 @@ export default async function groupRoutes(app: FastifyInstance) {
   });
 
   // -- join -------------------------------------------------------------------
-  app.post("/groups/join", async (req) => {
+  app.post(
+    "/groups/join",
+    {
+      ...rateLimited("groupJoin"),
+      schema: {
+        tags: ["Groups"],
+        summary: "Join a group with an invite code",
+        description:
+          "Adds the caller to the group the invite code belongs to. Re-using a code the caller has already redeemed is a no-op.",
+        body: {
+          ...openApiBody(joinGroupSchema),
+        },
+        response: {
+          200: {
+            description: "Joined group",
+            type: "object",
+            additionalProperties: true,
+            properties: { group: { type: "object", additionalProperties: true } },
+          },
+          ...openApiErrorResponses(400, 401, 404),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const body = z.object({ code: z.string().min(1) }).parse(req.body);
+    const body = joinGroupSchema.parse(req.body);
 
     const invite = await prisma.invite.findUnique({
       where: { code: body.code.toUpperCase() },
@@ -363,11 +752,15 @@ export default async function groupRoutes(app: FastifyInstance) {
           where: { id: invite.id },
           data: { uses: { increment: 1 } },
         });
-        await auditTx(tx, {
-          userId: auth.id,
-          action: "group.join",
-          entityType: "group",
-          entityId: invite.groupId,
+        await logActionTx(tx, {
+        correlationId: req.id,
+          actorId: auth.id,
+          groupId: invite.groupId,
+          actorType: "user",
+          action: AuditAction.GROUP_JOIN,
+          resourceType: "group",
+          resourceId: invite.groupId,
+          outcome: "success",
           metadata: { inviteId: invite.id },
         });
       });
@@ -380,9 +773,27 @@ export default async function groupRoutes(app: FastifyInstance) {
   });
 
   // -- leave ------------------------------------------------------------------
-  app.post("/groups/:id/leave", async (req) => {
+  app.post(
+    "/groups/:id/leave",
+    {
+      // Leaving is deliberately allowed for members of an archived group:
+      // archival must not trap a user in a group they can no longer act in.
+      preHandler: requireGroupMember({ param: "id" }),
+      schema: {
+        tags: ["Groups"],
+        summary: "Leave a group",
+        description:
+          "Removes the caller from the group. A sole admin cannot leave while other members remain.",
+        params: openApiIdParams(),
+        response: {
+          ...openApiOkResponse(),
+          ...openApiErrorResponses(401, 403, 404, 409),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const { id } = groupParamsSchema.parse(req.params);
 
     // The membership check, the last-admin guard, and the removal all run
     // inside one transaction so a concurrent leave/removal by another admin
@@ -407,7 +818,9 @@ export default async function groupRoutes(app: FastifyInstance) {
         where: { groupId_userId: { groupId: id, userId: auth.id } },
       });
       await auditTx(tx, {
+        correlationId: req.id,
         userId: auth.id,
+        groupId: id,
         action: "group.leave",
         entityType: "group",
         entityId: id,
@@ -417,84 +830,140 @@ export default async function groupRoutes(app: FastifyInstance) {
   });
 
   // -- remove member ---------------------------------------------------------
-  app.patch("/groups/:id/members/:memberId", async (req) => {
+  app.patch(
+    "/groups/:id/members/:memberId",
+    {
+      // Standardized on the shared `validateRequest` hook (issue #1177) so
+      // every group member management route validates params/body through
+      // the same centralized Zod schemas and preHandler wiring, instead of
+      // parsing ad hoc inside the handler. `groupAccessPlugin` reorders this
+      // hook to run after the admin guard regardless of array position.
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupMemberParamsSchema, body: memberRoleSchema }),
+      ],
+      schema: {
+        tags: ["Groups"],
+        summary: "Update a group member's role",
+        description:
+          "Admin-only alias of `POST /groups/:id/members/role` addressed by member user id, used to promote or demote a member.",
+        params: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            memberId: { type: "string" },
+          },
+          required: ["id", "memberId"],
+        },
+        body: {
+          ...openApiBody(memberRoleSchema),
+        },
+        response: {
+          200: {
+            description: "Member updated",
+            type: "object",
+            additionalProperties: true,
+            properties: { member: { type: "object", additionalProperties: true, example: { userId: "usr_123", role: "admin" } } },
+          },
+          ...openApiErrorResponses(400, 401, 403, 404, 409),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id, memberId } = z.object({ id: z.string(), memberId: z.string() }).parse(req.params);
-    const body = z.object({ role: z.enum(["admin", "member"]) }).parse(req.body);
+    const { id, memberId } = req.params as { id: string; memberId: string };
+    const body = req.body as MemberRoleInput;
     const updated = await prisma.$transaction(async (tx) => {
       await requireAdmin(id, auth.id, tx);
-      const member = await tx.groupMember.findUnique({ where: { groupId_userId: { groupId: id, userId: memberId } } });
+      const member = await tx.groupMember.findUnique({
+        where: { groupId_userId: { groupId: id, userId: memberId } },
+        include: { user: true },
+      });
       if (!member) throw Errors.notFound("Member not found in this group");
+      if (member.role === body.role) {
+        return member;
+      }
+      // Same last-admin rule as POST /groups/:id/members/role (#1122).
+      if (member.role === "admin" && body.role !== "admin") {
+        const adminCount = await tx.groupMember.count({ where: { groupId: id, role: "admin" } });
+        if (adminCount <= 1) {
+          throw Errors.conflict("last_admin", "Cannot demote the last admin of the group");
+        }
+      }
       const result = await tx.groupMember.update({
         where: { groupId_userId: { groupId: id, userId: memberId } },
         data: { role: body.role },
         include: { user: true },
       });
-      await auditTx(tx, {
-        userId: auth.id,
+      req.log.info(
+        {
+          userId: auth.id,
+          groupId: id,
+          memberId,
+          previousRole: member.role,
+          newRole: body.role,
+          action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        },
+        "Audit: group member role updated"
+      );
+      await logActionTx(tx, {
+        correlationId: req.id,
+        actorId: auth.id,
+        actorType: "user",
+        actorPublicKey: auth.stellarPublicKey,
         groupId: id,
-        action: ADMIN_AUDIT_ACTIONS.MEMBER_ROLE_UPDATED,
-        entityType: "group_member",
-        entityId: memberId,
-        metadata: { previousRole: member.role, role: body.role },
+        action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        resourceType: "group_member",
+        resourceId: memberId,
+        outcome: "success",
+        metadata: {
+          targetUserId: memberId,
+          previousRole: member.role,
+          newRole: body.role,
+        },
       });
       return result;
     });
     return { member: serializeMember(updated) };
   });
 
-  app.delete("/groups/:id/members/:memberId", async (req) => {
+  app.delete(
+    "/groups/:id/members/:memberId",
+    {
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupMemberParamsSchema }),
+      ],
+      schema: {
+        tags: ["Groups"],
+        summary: "Remove a member from a group",
+        description:
+          "Admin-only. The caller cannot remove themselves (use the leave endpoint) and the last admin cannot be removed.",
+        params: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            memberId: { type: "string" },
+          },
+          required: ["id", "memberId"],
+        },
+        response: {
+          ...openApiOkResponse(),
+          ...openApiErrorResponses(400, 401, 403, 404, 409),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id, memberId } = z
-      .object({ id: z.string(), memberId: z.string() })
-      .parse(req.params);
-    await requireAdmin(id, auth.id);
+    // Already validated and written back by the `validateRequest` preHandler
+    // above — re-parsing here would just repeat the same Zod check.
+    const { id, memberId } = req.params as { id: string; memberId: string };
 
-    if (memberId === auth.id) {
-      throw Errors.badRequest(
-        "SELF_REMOVE",
-        "Cannot remove yourself from the group; use the leave endpoint instead"
-      );
-    }
-
-    // The lookup, the last-admin guard, the delete, and the audit record run
-    // in one transaction. Previously they did not: two concurrent removals
-    // could each see two admins and both proceed, leaving the group with
-    // none, and the audit write happened after the commit where a failure
-    // would lose the record of a removal that had already happened.
-    await prisma.$transaction(async (tx) => {
-      const target = await tx.groupMember.findUnique({
-        where: { groupId_userId: { groupId: id, userId: memberId } },
-      });
-      if (!target) {
-        throw Errors.notFound("Member not found in this group");
-      }
-
-      if (target.role === "admin") {
-        const adminCount = await tx.groupMember.count({
-          where: { groupId: id, role: "admin" },
-        });
-        if (adminCount <= 1) {
-          throw Errors.conflict(
-            "last_admin",
-            "Cannot remove the last admin from the group"
-          );
-        }
-      }
-
-      await tx.groupMember.delete({
-        where: { groupId_userId: { groupId: id, userId: memberId } },
-      });
-
-      await auditTx(tx, {
-        userId: auth.id,
-        groupId: id,
-        action: AuditAction.GROUP_MEMBER_REMOVE,
-        entityType: "group",
-        entityId: id,
-        outcome: "success",
-        metadata: { removedUserId: memberId, removedRole: target.role },
-      });
+    await removeGroupMember({
+      actorUserId: auth.id,
+      groupId: id,
+      targetUserId: memberId,
+      correlationId: req.id,
     });
 
     return { ok: true };
@@ -510,15 +979,40 @@ export default async function groupRoutes(app: FastifyInstance) {
    * lost while the change commits). `auditTx` deliberately does not swallow
    * errors, so a failed audit write rolls the role change back with it.
    */
-  app.post("/groups/:id/members/role", async (req) => {
+  app.post(
+    "/groups/:id/members/role",
+    {
+      // See the matching note on the PATCH alias above (issue #1177): the
+      // same centralized Zod schemas now validate through `validateRequest`
+      // instead of being parsed again inside the handler.
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupParamsSchema, body: changeMemberRoleSchema }),
+      ],
+      schema: {
+        tags: ["Groups"],
+        summary: "Change a member's role",
+        description:
+          "Admin-only. Promotes or demotes a member; demoting the last admin is rejected.",
+        params: openApiIdParams(),
+        body: {
+          ...openApiBody(changeMemberRoleSchema),
+        },
+        response: {
+          200: {
+            description: "Role changed",
+            type: "object",
+            additionalProperties: true,
+            properties: { member: { type: "object", additionalProperties: true, example: { userId: "usr_123", role: "member" } } },
+          },
+          ...openApiErrorResponses(400, 401, 403, 404, 409),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
-    const body = z
-      .object({
-        userId: z.string().min(1).max(64),
-        role: z.enum(["admin", "member"]),
-      })
-      .parse(req.body);
+    const { id } = req.params as { id: string };
+    const body = req.body as ChangeMemberRoleInput;
 
     const updated = await prisma.$transaction(async (tx) => {
       // Authorization is re-checked inside the transaction so a concurrent
@@ -557,12 +1051,15 @@ export default async function groupRoutes(app: FastifyInstance) {
         data: { role: body.role },
       });
 
-      await auditTx(tx, {
-        userId: auth.id,
+      await logActionTx(tx, {
+        correlationId: req.id,
+        actorId: auth.id,
+        actorType: "user",
+        actorPublicKey: auth.stellarPublicKey,
         groupId: id,
-        action: "group.member_role_change",
-        entityType: "group_member",
-        entityId: body.userId,
+        action: AuditAction.GROUP_MEMBER_ROLE_CHANGE,
+        resourceType: "group_member",
+        resourceId: body.userId,
         outcome: "success",
         metadata: {
           targetUserId: body.userId,
@@ -578,9 +1075,26 @@ export default async function groupRoutes(app: FastifyInstance) {
   });
 
   // -- archive ----------------------------------------------------------------
-  app.post("/groups/:id/archive", async (req) => {
+  app.post(
+    "/groups/:id/archive",
+    {
+      // Archiving is the transition that *creates* the closed state, and it is
+      // idempotent, so this guard does not require an already-live group.
+      preHandler: requireGroupAdmin({ param: "id" }),
+      schema: {
+        tags: ["Groups"],
+        summary: "Archive a group",
+        description: "Admin-only. Marks the group archived; historical data is retained.",
+        params: openApiIdParams(),
+        response: {
+          ...openApiResponse({ group: openApiSchemaRef("Group") }, ["group"]),
+          ...openApiErrorResponses(401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const { id } = groupParamsSchema.parse(req.params);
 
     const group = await prisma.$transaction(async (tx) => {
       await requireAdmin(id, auth.id, tx);
@@ -589,7 +1103,9 @@ export default async function groupRoutes(app: FastifyInstance) {
         data: { archived: true },
       });
       await auditTx(tx, {
+        correlationId: req.id,
         userId: auth.id,
+        groupId: id,
         action: "group.archive",
         entityType: "group",
         entityId: id,

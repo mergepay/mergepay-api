@@ -2,7 +2,7 @@
   "name": "mergepay-api",
   "version": "0.1.0",
   "private": true,
-  "description": "Mergepay API — Stellar-native group expense settlement backend.",
+  "description": "Mergepay API \u2014 Stellar-native group expense settlement backend.",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
@@ -15,10 +15,15 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "lint": "eslint \"src/**/*.ts\"",
     "prisma:generate": "prisma generate",
+    "prisma:validate": "prisma validate",
     "prisma:migrate": "prisma migrate dev",
+    "prisma:status": "tsx scripts/check-migration-health.ts",
     "prisma:deploy": "prisma db push --accept-data-loss",
+    "prisma:check-drift": "prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code",
     "db:seed": "tsx prisma/seed.ts",
-    "gen:sep10key": "tsx scripts/gen-sep10-key.ts"
+    "gen:sep10key": "tsx scripts/gen-sep10-key.ts",
+    "db:migration-health": "tsx scripts/check-migration-health.ts",
+    "migrate:health": "tsx scripts/check-migration-health.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

@@ -1,5 +1,4 @@
-import { FastifyInstance } from "fastify";
-import { z } from "zod";
+import { FastifyInstance, FastifyRequest } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import { prisma } from "../db";
 import { config } from "../config";
@@ -11,36 +10,64 @@ import {
   applyWithdrawalTransition,
   mapAnchorStatusToWithdrawalStatus,
 } from "../services/withdrawal-status";
-import { auditTx } from "../services/audit";
-import { rateLimited } from "../lib/rate-limit";
-import { ipKey } from "../services/rate-limit-keys";
-import { safeFailureMessage } from "../services/job-retry";
 import {
-  paginationQuerySchema,
+  accountPublicKeys,
+  sep24CallbackAuditMetadata,
+  sep24LifecycleAction,
+} from "../services/sep24-audit";
+import { rateLimited } from "../lib/rate-limit";
+import {
+  applySep24Callback,
+  completeSep24Interactive,
+  startSep24InteractiveFlow,
+} from "../services/sep24";
+import {
   buildPage,
   cursorFilter,
   cursorOrderBy,
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
+import { composeWhere, dateRangeWhere } from "../schemas/common";
 import { serializeAnchorSession } from "../serializers";
-import { validateAsset } from "../services/assets";
-import { sep24InteractiveRequestSchema } from "../validations/sep24";
-import { openApiBody, openApiEnvelope, openApiIdParams } from "../lib/openapi";
+import { getStatusHistory } from "../services/status-history";
+import {
+  anchorSessionListQuerySchema,
+  sep24CallbackQuerySchema,
+  sep24CompleteRequestSchema,
+  sep24DepositRequestSchema,
+  sep24InitQuerySchema,
+  sep24NoParamsSchema,
+  sep24NoQuerySchema,
+  sep24SessionParamsSchema,
+  sep24SessionQuerySchema,
+  sep24WithdrawRequestSchema,
+} from "../validations/sep24";
+import {
+  sep24CallbackSchema,
+  sep24DepositValidationMiddleware,
+  sep24WithdrawValidationMiddleware,
+} from "../schemas/sep24";
+import { openApiBody, openApiEnvelope, openApiErrorResponses, openApiIdParams } from "../lib/openapi";
 
 export default async function anchorRoutes(app: FastifyInstance) {
   // Every anchor route that reaches an anchor gets an explicit budget so a
   // client cannot amplify one Mergepay request into unbounded upstream ones.
+  // The global budget is 100 requests per window (`RATE_LIMIT_GLOBAL_MAX`).
   //
-  //  - anchorInit  — deposit/withdraw start and interactive completion. Each
-  //    call fans out to stellar.toml + SEP-10 + SEP-24, so it is the tightest
-  //    policy in the API.
-  //  - anchorPoll  — status reads. Cheaper, but still upstream-amplifying (or,
-  //    for the DB-backed session list, the endpoint clients poll in a loop).
+  //  - anchorInit  — 10/window (RATE_LIMIT_ANCHOR_INIT_MAX) for deposit/withdraw
+  //    start and interactive completion. Each call fans out to stellar.toml +
+  //    SEP-10 + SEP-24, so it is the tightest policy in the API.
+  //  - anchorPoll  — 60/window (RATE_LIMIT_ANCHOR_POLL_MAX) for status reads.
+  //    Cheaper, but still upstream-amplifying (or, for the DB-backed session
+  //    list, the endpoint clients poll in a loop).
+  //  - anchorWebhook — 50/window (RATE_LIMIT_ANCHOR_WEBHOOK_MAX) for the
+  //    shared-secret callback, below the global budget but loose enough for
+  //    anchor retries.
   //
-  // Both are keyed by the authenticated user, so one caller can never exhaust
-  // another's budget. The webhook is keyed by IP because it is authenticated
-  // by shared secret rather than a session.
+  // Both authenticated policies are keyed by user, so one caller can never
+  // exhaust another's budget. The webhook is keyed by IP because it is
+  // authenticated by shared secret rather than a session.
   const initLimit = rateLimited("anchorInit");
   const pollLimit = rateLimited("anchorPoll");
 
@@ -57,92 +84,76 @@ export default async function anchorRoutes(app: FastifyInstance) {
         response: openApiEnvelope("anchors"),
       },
     },
-    async () => {
-    try {
-      const t = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
-      return {
-        anchors: [
-          {
-            name: config.ANCHOR_NAME,
-            homeDomain: config.ANCHOR_HOME_DOMAIN,
-            assets: t.assets.length
-              ? t.assets
-              : [
-                  { code: "SRT", issuer: null },
-                  { code: config.STABLE_ASSET_CODE, issuer: config.STABLE_ASSET_ISSUER },
-                ],
-          },
-        ],
-      };
-    } catch {
-      // Fall back to a static descriptor if the toml can't be fetched.
-      return {
-        anchors: [
-          {
-            name: config.ANCHOR_NAME,
-            homeDomain: config.ANCHOR_HOME_DOMAIN,
-            assets: [
-              { code: "SRT", issuer: null },
-              { code: config.STABLE_ASSET_CODE, issuer: config.STABLE_ASSET_ISSUER },
-            ],
-          },
-        ],
-      };
+    async (req) => {
+      sep24NoParamsSchema.parse(req.params ?? {});
+      sep24NoQuerySchema.parse(req.query ?? {});
+      try {
+        const t = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
+        return {
+          anchors: [
+            {
+              name: config.ANCHOR_NAME,
+              homeDomain: config.ANCHOR_HOME_DOMAIN,
+              assets: t.assets.length
+                ? t.assets
+                : [
+                    { code: "SRT", issuer: null },
+                    { code: config.STABLE_ASSET_CODE, issuer: config.STABLE_ASSET_ISSUER },
+                  ],
+            },
+          ],
+        };
+      } catch {
+        // Fall back to a static descriptor if the toml can't be fetched.
+        return {
+          anchors: [
+            {
+              name: config.ANCHOR_NAME,
+              homeDomain: config.ANCHOR_HOME_DOMAIN,
+              assets: [
+                { code: "SRT", issuer: null },
+                { code: config.STABLE_ASSET_CODE, issuer: config.STABLE_ASSET_ISSUER },
+              ],
+            },
+          ],
+        };
+      }
     }
-  }
   );
 
   // -- start deposit / withdraw -----------------------------------------------
-  async function start(kind: "deposit" | "withdrawal", req: any) {
+  //
+  // The `validateSep24Deposit` / `validateSep24Withdraw` preHandler hooks reject
+  // malformed requests before any anchor I/O. The handler re-parses through the
+  // same exported schema functions so it reads typed, normalised values without
+  // introducing a second source of truth.
+  async function start(kind: "deposit" | "withdrawal", req: FastifyRequest) {
     const auth = requireUser(req);
-    const body = sep24InteractiveRequestSchema.parse(req.body);
-
-    // Validate that the requested asset is supported.
-    validateAsset(body.assetCode);
-
-    const t = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
-    const challenge = await anchorService.getChallenge(
-      t.webAuthEndpoint,
-      auth.stellarPublicKey
-    );
-
-    const session = await prisma.$transaction(async (tx) => {
-      const created = await tx.anchorSession.create({
-        data: {
-          userId: auth.id,
-          anchorName: body.anchorName ?? config.ANCHOR_NAME,
-          kind,
-          assetCode: body.assetCode,
-          status: "incomplete",
-        },
-      });
-      await auditTx(tx, {
-        userId: auth.id,
-        action: "anchor_session.start",
-        entityType: "anchor_session",
-        entityId: created.id,
-        metadata: { kind, assetCode: body.assetCode },
-      });
-      return created;
+    const { session, challenge } = await startSep24InteractiveFlow({
+      kind,
+      body: req.body,
+      actor: auth,
+      correlationId: req.id,
     });
-
-    return {
-      session: serializeAnchorSession(session),
-      challenge,
-    };
+    return { session: serializeAnchorSession(session), challenge };
   }
 
   app.post(
     "/anchors/deposit",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24DepositValidationMiddleware],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 interactive deposit",
         description:
           "Initiates a SEP-24 interactive deposit session and returns an anchor auth challenge.",
-        body: openApiBody(sep24InteractiveRequestSchema),
+        // Documented from the same Zod schema the preHandler parses with, but
+        // with the rules stripped: the middleware is the only validator, so a
+        // rejection arrives in the documented VALIDATION_ERROR envelope with
+        // `issues`.
+        querystring: openApiBody(sep24InitQuerySchema, { enforce: false }),
+        body: openApiBody(sep24DepositRequestSchema, { enforce: false }),
         response: {
           200: {
             type: "object",
@@ -152,23 +163,29 @@ export default async function anchorRoutes(app: FastifyInstance) {
               challenge: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
-    (req) => start("deposit", req)
+    async (req) => {
+      sep24NoParamsSchema.parse(req.params ?? {});
+      sep24InitQuerySchema.parse(req.query ?? {});
+      return start("deposit", req);
+    }
   );
 
   app.post(
     "/anchors/withdraw",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24WithdrawValidationMiddleware],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 interactive withdrawal",
         description:
           "Initiates a SEP-24 interactive withdrawal session and returns an anchor auth challenge.",
-        body: openApiBody(sep24InteractiveRequestSchema),
+        querystring: openApiBody(sep24InitQuerySchema, { enforce: false }),
+        body: openApiBody(sep24WithdrawRequestSchema, { enforce: false }),
         response: {
           200: {
             type: "object",
@@ -178,10 +195,15 @@ export default async function anchorRoutes(app: FastifyInstance) {
               challenge: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
-    (req) => start("withdrawal", req)
+    async (req) => {
+      sep24NoParamsSchema.parse(req.params ?? {});
+      sep24InitQuerySchema.parse(req.query ?? {});
+      return start("withdrawal", req);
+    }
   );
 
   // -- complete (exchange signed challenge for interactive url) ---------------
@@ -194,16 +216,35 @@ export default async function anchorRoutes(app: FastifyInstance) {
         tags: ["SEP-24"],
         summary: "Complete SEP-24 interactive session",
         description:
-          "Exchanges signed SEP-10 challenge for an anchor JWT and returns the SEP-24 interactive URL.",
+          "Validates the session path, query, and signed SEP-10 challenge XDR with Zod, exchanges it for an anchor JWT, and returns the SEP-24 interactive URL.",
         params: openApiIdParams(),
-        body: openApiBody(z.object({ signedXdr: z.string().min(1) })),
-        response: openApiEnvelope("session"),
+        querystring: openApiBody(sep24SessionQuerySchema, { enforce: false }),
+        // Documented from the same Zod schema the handler parses with, with the
+        // rules stripped so the handler's parse is the only validator and a
+        // rejection keeps the documented VALIDATION_ERROR envelope.
+        body: openApiBody(sep24CompleteRequestSchema, { enforce: false }),
+        response: {
+          200: {
+            type: "object",
+            additionalProperties: false,
+            required: ["type", "url", "id", "session"],
+            properties: {
+              type: { type: "string", enum: ["interactive"] },
+              url: { type: "string", format: "uri" },
+              id: { type: "string" },
+              session: { type: "object", additionalProperties: true },
+            },
+          },
+        },
       },
     },
     async (req) => {
       const auth = requireUser(req);
-      const { id } = z.object({ id: z.string() }).parse(req.params);
-      const body = z.object({ signedXdr: z.string().min(1) }).parse(req.body);
+      // Query, path, then body: all Zod-owned, and all parsed before the
+      // session is read or the anchor is contacted.
+      sep24SessionQuerySchema.parse(req.query ?? {});
+      const { id } = sep24SessionParamsSchema.parse(req.params);
+      const body = sep24CompleteRequestSchema.parse(req.body);
 
       const session = await prisma.anchorSession.findUnique({
         where: { id },
@@ -212,11 +253,8 @@ export default async function anchorRoutes(app: FastifyInstance) {
         throw Errors.notFound("Anchor session not found");
       }
 
-      const t = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
-      const token = await anchorService.getToken(t.webAuthEndpoint, body.signedXdr);
-      const interactive = await anchorService.startInteractive({
-        transferServer: t.transferServerSep24,
-        token,
+      const { token, interactive } = await completeSep24Interactive({
+        signedXdr: body.signedXdr,
         kind: session.kind as "deposit" | "withdrawal",
         assetCode: session.assetCode,
         account: auth.stellarPublicKey,
@@ -236,7 +274,12 @@ export default async function anchorRoutes(app: FastifyInstance) {
         },
       });
 
-      return { session: serializeAnchorSession(updated) };
+      return {
+        type: "interactive" as const,
+        url: interactive.url,
+        id: interactive.id,
+        session: serializeAnchorSession(updated),
+      };
     }
   );
 
@@ -245,11 +288,12 @@ export default async function anchorRoutes(app: FastifyInstance) {
     "/anchors/sessions",
     {
       preHandler: [app.authenticate],
+      ...pollLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "List user anchor sessions",
         description:
-          "Returns a paginated list of SEP-24 interactive sessions for the authenticated user.",
+          "Returns a paginated list of SEP-24 interactive sessions for the authenticated user. Accepts the shared pagination parameters plus optional kind, status, assetCode, startDate, and endDate filters.",
         response: {
           200: {
             type: "object",
@@ -264,14 +308,31 @@ export default async function anchorRoutes(app: FastifyInstance) {
     },
     async (req) => {
       const auth = requireUser(req);
-      const { cursor, limit, order } = paginationQuerySchema.parse(req.query ?? {});
+      sep24NoParamsSchema.parse(req.params ?? {});
+      const {
+        cursor,
+        limit,
+        order,
+        kind,
+        status,
+        assetCode,
+        startDate,
+        endDate,
+      } = anchorSessionListQuerySchema.parse(req.query ?? {});
       const position = requireCursor(cursor);
+      const createdAt = dateRangeWhere({ startDate, endDate });
+      const cursorScope = cursorFilter(position, order);
+      const filters = [
+        { userId: auth.id },
+        ...(kind ? [{ kind }] : []),
+        ...(status ? [{ status }] : []),
+        ...(assetCode ? [{ assetCode }] : []),
+        ...(createdAt ? [{ createdAt }] : []),
+      ];
+      const where = composeWhere(filters, cursorScope, ["createdAt"]);
 
       const sessions = await prisma.anchorSession.findMany({
-        where: {
-          userId: auth.id,
-          ...cursorFilter(position, order),
-        },
+        where,
         orderBy: cursorOrderBy(order),
         take: takeForPage(limit),
       });
@@ -294,14 +355,19 @@ export default async function anchorRoutes(app: FastifyInstance) {
       schema: {
         tags: ["SEP-24"],
         summary: "Get anchor session status",
-        description: "Returns details and status for a specific SEP-24 anchor session.",
+        description:
+          "Validates the session path and query with Zod, then returns details and status for a specific SEP-24 anchor session.",
         params: openApiIdParams(),
+        querystring: openApiBody(sep24SessionQuerySchema, { enforce: false }),
         response: openApiEnvelope("session"),
       },
     },
     async (req) => {
       const auth = requireUser(req);
-      const { id } = z.object({ id: z.string() }).parse(req.params);
+      // Unknown query parameters are rejected rather than ignored, matching
+      // every other SEP-24 status read in this API.
+      sep24SessionQuerySchema.parse(req.query ?? {});
+      const { id } = sep24SessionParamsSchema.parse(req.params);
 
       const session = await prisma.anchorSession.findUnique({
         where: { id },
@@ -310,7 +376,17 @@ export default async function anchorRoutes(app: FastifyInstance) {
         throw Errors.notFound("Anchor session not found");
       }
 
-      return { session: serializeAnchorSession(session) };
+      // The timeline lives in `status_history`, keyed by (entityType, entityId)
+      // rather than by a Prisma relation, so nothing reads it back on the
+      // session query itself. Without this the route answered every poll with
+      // an empty history, which is a claim about the transaction, not an
+      // absence of data.
+      const history = await getStatusHistory({
+        entityType: "anchor_session",
+        entityId: session.id,
+      });
+
+      return { session: serializeAnchorSession({ ...session, statusHistory: history }) };
     }
   );
 
@@ -318,26 +394,27 @@ export default async function anchorRoutes(app: FastifyInstance) {
   // Rate limiting here is abuse protection for an unauthenticated-until-
   // checked endpoint; it never substitutes for the shared-secret check
   // below, which remains the actual authentication/authorization gate.
+  // `anchorWebhook` is 50 requests per window from
+  // `RATE_LIMIT_ANCHOR_WEBHOOK_MAX`, below the global 100: enough headroom for
+  // anchor retries without leaving this credential-gated ingress unlimited.
   app.post(
     "/anchors/webhook",
     {
-      config: {
-        rateLimit: {
-          max: config.SEP24_RATE_LIMIT_MAX,
-          timeWindow: config.RATE_LIMIT_WINDOW_MS,
-          keyGenerator: ipKey("anchor.webhook"),
-        },
-      },
+      ...rateLimited("anchorWebhook"),
       schema: {
         tags: ["SEP-24"],
         summary: "Anchor status webhook",
         description: "Receives signed webhook status notifications from SEP-24 anchors.",
+        body: openApiBody(sep24CallbackSchema),
         response: {
           200: {
             type: "object",
             additionalProperties: true,
             properties: {
-              ok: { type: "boolean" },
+              received: { type: "boolean" },
+              status: { type: "string" },
+              matched: { type: "integer" },
+              updated: { type: "integer" },
             },
           },
         },
@@ -349,60 +426,38 @@ export default async function anchorRoutes(app: FastifyInstance) {
       if (!secret || !constantTimeEqual(secret, config.ANCHOR_WEBHOOK_SECRET)) {
         return reply.code(200).send({ ok: true }); // don't reveal verification result
       }
-      const body = z
-        .object({
-          transaction: z
-            .object({ id: z.string(), status: z.string(), message: z.string().optional() })
-            .optional(),
-          id: z.string().optional(),
-          status: z.string().optional(),
-          message: z.string().optional(),
-        })
-        .passthrough()
-        .parse(req.body ?? {});
 
-      const externalId = body.transaction?.id ?? body.id;
-      const status = body.transaction?.status ?? body.status;
-      if (externalId && status) {
-        const mappedStatus = mapAnchorStatus(status);
-        const rawMessage = body.transaction?.message ?? body.message;
-        const sanitizedMessage = typeof rawMessage === "string" ? safeFailureMessage(rawMessage) : null;
+      sep24NoParamsSchema.parse(req.params ?? {});
+      sep24CallbackQuerySchema.parse(req.query ?? {});
+      const callback = sep24CallbackSchema.parse(req.body ?? {});
+      const result = await applySep24Callback(callback);
 
-        const sessions = await prisma.anchorSession.findMany({
-          where: { externalTransactionId: externalId },
+      const withdrawal = await prisma.withdrawal.findUnique({
+        where: { anchorTxId: callback.externalTransactionId },
+      });
+      if (withdrawal) {
+        const publicKeys = await accountPublicKeys([withdrawal.userId]);
+        await applyWithdrawalTransition({
+          withdrawalId: withdrawal.id,
+          nextStatus: mapAnchorStatusToWithdrawalStatus(
+            mapAnchorStatus(callback.rawStatus)
+          ),
+          source: "webhook",
+          auditAction: sep24LifecycleAction("withdrawal", callback.rawStatus),
+          auditMetadata: sep24CallbackAuditMetadata(callback),
+          actorPublicKey: publicKeys.get(withdrawal.userId),
         });
-        for (const session of sessions) {
-          // applyAnchorSessionTransition atomically validates the transition
-          // against the finite state map and writes its audit record in the
-          // same database transaction as the status change — see
-          // src/services/anchor-status.ts. An out-of-order or duplicate
-          // webhook delivery is a no-op rather than a regression.
-          await applyAnchorSessionTransition({
-            sessionId: session.id,
-            nextStatus: mappedStatus,
-            source: "webhook",
-            extraData: mappedStatus === "error" ? {
-              failureReason: sanitizedMessage,
-            } : undefined,
-          });
-        }
-
-        // The simpler `Withdrawal` record (POST /withdraw) is a separate
-        // table keyed by the same anchor transaction id — see
-        // src/services/withdrawal-status.ts for why it has its own status
-        // vocabulary and transition map.
-        const withdrawal = await (prisma as any).withdrawal.findUnique({
-          where: { anchorTxId: externalId },
-        });
-        if (withdrawal) {
-          await applyWithdrawalTransition({
-            withdrawalId: withdrawal.id,
-            nextStatus: mapAnchorStatusToWithdrawalStatus(mappedStatus),
-            source: "webhook",
-          });
-        }
       }
-      return reply.code(200).send({ ok: true });
+
+      // 200 regardless of whether a session matched or the transition applied:
+      // anchors retry non-2xx responses, and re-delivering a callback that was
+      // correctly processed as a no-op only amplifies load.
+      return reply.code(200).send({
+        received: true,
+        status: result.status,
+        matched: result.matched,
+        updated: result.updated,
+      });
     }
   );
 }

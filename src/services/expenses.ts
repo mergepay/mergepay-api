@@ -17,6 +17,8 @@ import { Errors } from "../errors";
 import {
   buildPage,
   cursorFilter,
+  DEFAULT_PAGE_SIZE,
+  GROUP_LIST_MAX_PAGE_SIZE,
   cursorOrderBy,
   paginationQuerySchema,
   requireCursor,
@@ -35,6 +37,18 @@ import {
  */
 export const EXPENSE_STATUSES = ["PENDING", "SETTLED"] as const;
 export type ExpenseStatus = (typeof EXPENSE_STATUSES)[number];
+
+/**
+ * A status filter that accepts the canonical upper-case value or any casing the
+ * caller sends (`?status=pending`). The API documents upper case, but a filter
+ * that silently rejected `pending` while `PENDING` worked would be a trap — and
+ * an unrecognized value still fails validation with a 400 rather than returning
+ * an empty page.
+ */
+const expenseStatusFilterSchema = z
+  .string()
+  .transform((value) => value.toUpperCase())
+  .pipe(z.enum(EXPENSE_STATUSES));
 
 /** The per-share value stored in the database for a settled share. */
 const SHARE_SETTLED = "settled";
@@ -56,10 +70,18 @@ export const FILTERABLE_ASSETS = ["XLM", "USDC"] as const;
  * identically to every other paginated route; the filters are additive.
  */
 export const expenseListQuerySchema = paginationQuerySchema.extend({
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(GROUP_LIST_MAX_PAGE_SIZE)
+    .default(DEFAULT_PAGE_SIZE),
   asset: z.enum(FILTERABLE_ASSETS).optional(),
-  status: z.enum(EXPENSE_STATUSES).optional(),
+  status: expenseStatusFilterSchema.optional(),
   startDate: z.string().datetime({ offset: true }).optional(),
   endDate: z.string().datetime({ offset: true }).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  categoryId: z.string().min(1).max(64).optional(),
   /**
    * Opt-in total count. Counting a filtered set is a second query over every
    * matching row, which the pagination contract deliberately avoids paying on
@@ -76,7 +98,11 @@ export type ExpenseListQuery = z.infer<typeof expenseListQuerySchema>;
 /** Page of expenses plus its metadata, with `total` only when requested. */
 export interface ExpenseListPage<T> {
   items: T[];
-  meta: PageMeta & { total?: number };
+  meta: PageMeta & {
+    total?: number;
+    page?: number;
+    totalPages?: number;
+  };
 }
 
 /**
@@ -142,7 +168,7 @@ export function assertValidRange(
  */
 export function expenseFilters(
   groupId: string,
-  query: Pick<ExpenseListQuery, "asset" | "status" | "startDate" | "endDate">
+  query: Pick<ExpenseListQuery, "asset" | "status" | "startDate" | "endDate" | "categoryId">
 ): Prisma.ExpenseWhereInput[] {
   return [
     { groupId },
@@ -150,6 +176,16 @@ export function expenseFilters(
     ...(query.status ? [expenseStatusFilter(query.status)] : []),
     ...(query.startDate || query.endDate
       ? [dateFilter(query.startDate, query.endDate)]
+      : []),
+    ...(query.categoryId
+      ? [
+          {
+            OR: [
+              { description: { contains: query.categoryId, mode: "insensitive" as Prisma.QueryMode } },
+              { memo: { equals: query.categoryId } },
+            ],
+          },
+        ]
       : []),
   ];
 }
@@ -167,8 +203,45 @@ export async function listGroupExpenses<T extends { createdAt: Date; id: string 
 ): Promise<ExpenseListPage<T>> {
   assertValidRange(query.startDate, query.endDate);
 
-  const position = requireCursor(query.cursor);
   const filters = expenseFilters(groupId, query);
+  const whereFilters: Prisma.ExpenseWhereInput =
+    filters.length === 1 ? { groupId } : { AND: filters };
+
+  // Offset page-based pagination
+  if (query.page !== undefined) {
+    const page = query.page;
+    const limit = query.limit ?? DEFAULT_PAGE_SIZE;
+    const skip = (page - 1) * limit;
+
+    const [rows, total] = await Promise.all([
+      prisma.expense.findMany({
+        where: whereFilters,
+        include,
+        orderBy: cursorOrderBy(query.order),
+        skip,
+        take: limit,
+      }),
+      prisma.expense.count({
+        where: whereFilters,
+      }),
+    ]);
+
+    const totalPages = Math.ceil(total / limit);
+    return {
+      items: rows as unknown as T[],
+      meta: {
+        page,
+        totalPages,
+        total,
+        limit,
+        hasMore: page < totalPages,
+        nextCursor: null,
+        order: query.order,
+      },
+    };
+  }
+
+  const position = requireCursor(query.cursor);
 
   // With no filters beyond the group scope, the query keeps the flat shape it
   // has always had (`{ groupId, ...cursor }`). Only a filtered request pays for
@@ -197,7 +270,89 @@ export async function listGroupExpenses<T extends { createdAt: Date; id: string 
   // Counted over the filters alone — the cursor describes where this page
   // starts, so including it would count only the remainder of the scan.
   const total = await prisma.expense.count({
-    where: filters.length === 1 ? { groupId } : { AND: filters },
+    where: whereFilters,
   });
   return { items, meta: { ...meta, total } };
 }
+
+/**
+ * Dedicated schema for group expense history with pagination and filtering.
+ */
+export const groupExpenseHistorySchema = paginationQuerySchema.extend({
+  asset: z.enum(FILTERABLE_ASSETS).optional(),
+  assetCode: z.string().optional(),
+  status: expenseStatusFilterSchema.optional(),
+  startDate: z.string().datetime({ offset: true }).optional(),
+  endDate: z.string().datetime({ offset: true }).optional(),
+  fromDate: z.string().datetime().optional(),
+  toDate: z.string().datetime().optional(),
+  offset: z.coerce.number().int().min(0).optional(),
+  includeTotal: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .transform((value) => value === true || value === "true")
+    .optional(),
+});
+
+export type GroupExpenseHistoryQuery = z.infer<typeof groupExpenseHistorySchema>;
+
+/**
+ * List group expense history with cursor or offset-based pagination and filtering.
+ */
+export async function listGroupExpenseHistory<T extends { createdAt: Date; id: string }>(
+  groupId: string,
+  query: GroupExpenseHistoryQuery,
+  include: Prisma.ExpenseInclude
+): Promise<ExpenseListPage<T>> {
+  const start = query.startDate ?? query.fromDate;
+  const end = query.endDate ?? query.toDate;
+  assertValidRange(start, end);
+
+  const normalizedAsset = (query.asset ?? (query.assetCode ? (query.assetCode as "XLM" | "USDC") : undefined));
+  const filters = expenseFilters(groupId, {
+    asset: normalizedAsset,
+    status: query.status,
+    startDate: start,
+    endDate: end,
+  });
+
+  const position = requireCursor(query.cursor);
+  const cursorCondition = cursorFilter(position, query.order);
+  const where: Prisma.ExpenseWhereInput =
+    filters.length === 1
+      ? { groupId, ...cursorCondition }
+      : { AND: [...filters, cursorCondition] };
+
+  const takeCount = takeForPage(query.limit);
+  const skipCount = query.offset ?? undefined;
+
+  const rows = (await prisma.expense.findMany({
+    where,
+    include,
+    orderBy: cursorOrderBy(query.order),
+    take: takeCount,
+    skip: skipCount,
+  })) as unknown as T[];
+
+  const { items, meta } = buildPage(rows, query.limit, query.order);
+
+  const total = query.includeTotal
+    ? await prisma.expense.count({
+        where: filters.length === 1 ? { groupId } : { AND: filters },
+      })
+    : undefined;
+
+  return {
+    items,
+    meta: {
+      ...meta,
+      ...(total !== undefined ? { total } : {}),
+    },
+  };
+}
+
+export {
+  expensePaymentIntent,
+  validateExpenseXdr,
+  type ExpenseIntentRecord,
+} from "./expense-xdr";
+

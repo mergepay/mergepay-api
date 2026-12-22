@@ -60,13 +60,13 @@ function kb(bytes: number): string {
  * Matched on the code rather than the message: the codes are part of those
  * packages' public contract, and the messages are not.
  */
-const LIMIT_CODES: Record<string, () => RequestLimitError> = {
+const LIMIT_CODES: Record<string, (bodyLimitBytes?: number) => RequestLimitError> = {
   // Fastify core: the request body exceeded the route's (or the instance's)
   // bodyLimit. 413 rather than 400 — the request was well-formed, just too big.
-  FST_ERR_CTP_BODY_TOO_LARGE: () => ({
+  FST_ERR_CTP_BODY_TOO_LARGE: (bodyLimitBytes?: number) => ({
     status: 413,
     code: ErrorCode.REQUEST_TOO_LARGE,
-    message: `Request body is too large. The limit is ${kb(config.JSON_BODY_LIMIT_BYTES)}.`,
+    message: `Request body is too large. The limit is ${kb(bodyLimitBytes ?? config.JSON_BODY_LIMIT_BYTES)}.`,
   }),
 
   // @fastify/multipart: one uploaded file exceeded `fileSize`.
@@ -126,13 +126,16 @@ const MALFORMED_MULTIPART_MARKERS = [
  * limit rejection produces the same shaped response as any other client error
  * while keeping its own code.
  */
-export function toRequestLimitError(error: unknown): RequestLimitError | null {
+export function toRequestLimitError(
+  error: unknown,
+  bodyLimitBytes?: number
+): RequestLimitError | null {
   if (!error || typeof error !== "object") return null;
 
   const code = (error as { code?: unknown }).code;
   if (typeof code === "string") {
     const resolve = LIMIT_CODES[code];
-    if (resolve) return resolve();
+    if (resolve) return resolve(bodyLimitBytes);
   }
 
   const message = (error as { message?: unknown }).message;
@@ -159,6 +162,7 @@ export function toRequestLimitError(error: unknown): RequestLimitError | null {
 export function requestLimits() {
   return {
     jsonBodyBytes: config.JSON_BODY_LIMIT_BYTES,
+    expenseBodyBytes: config.EXPENSE_BODY_LIMIT_BYTES,
     multipartFileBytes: config.MULTIPART_FILE_SIZE_BYTES,
     multipartFieldBytes: config.MULTIPART_FIELD_SIZE_BYTES,
     multipartMaxFiles: config.MULTIPART_MAX_FILES,

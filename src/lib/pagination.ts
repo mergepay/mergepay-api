@@ -63,18 +63,33 @@ export const DEFAULT_PAGE_SIZE = 50;
  */
 export const MAX_PAGE_SIZE = 100;
 
+export const GROUP_LIST_MAX_PAGE_SIZE = 200;
+
 export type SortOrder = "asc" | "desc";
 
 /**
  * The shared query schema. Routes with no extra parameters parse `req.query`
  * with this directly; routes with their own filters extend it with `.extend()`
  * so the pagination contract stays identical across all of them.
+ *
+ * `strict()` rejects unknown query parameters rather than silently stripping
+ * them: `?page=3` on a cursor-based endpoint is a client bug, and dropping the
+ * key would let a caller believe page-based paging worked. Routes that need
+ * extra filters should add them with `.extend()` (which preserves strictness
+ * for the pagination keys), not by loosening this schema.
  */
-export const paginationQuerySchema = z.object({
-  cursor: z.string().min(1).max(512).optional(),
-  limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
-  order: z.enum(["asc", "desc"]).default("desc"),
-});
+export const paginationQuerySchema = z
+  .object({
+    cursor: z.string().min(1).max(512).optional(),
+    limit: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_PAGE_SIZE)
+      .default(DEFAULT_PAGE_SIZE),
+    order: z.enum(["asc", "desc"]).default("desc"),
+  })
+  .strict();
 
 export type PaginationQuery = z.infer<typeof paginationQuerySchema>;
 
@@ -94,6 +109,42 @@ export interface CursorPosition {
 
 export function encodeCursor(createdAt: Date, id: string): string {
   return Buffer.from(`${createdAt.getTime()}_${id}`).toString("base64url");
+}
+
+export interface MemberCursorPosition {
+  displayName: string;
+  id: string;
+}
+
+export function encodeMemberCursor(displayName: string, id: string): string {
+  return Buffer.from(JSON.stringify({ displayName, id })).toString("base64url");
+}
+
+export function decodeMemberCursor(cursor: string): MemberCursorPosition | null {
+  try {
+    const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf-8"));
+    if (
+      typeof decoded !== "object" ||
+      decoded === null ||
+      typeof decoded.displayName !== "string" ||
+      typeof decoded.id !== "string" ||
+      !decoded.id
+    ) {
+      return null;
+    }
+    return { displayName: decoded.displayName, id: decoded.id };
+  } catch {
+    return null;
+  }
+}
+
+export function requireMemberCursor(cursor: string | undefined): MemberCursorPosition | null {
+  if (!cursor) return null;
+  const position = decodeMemberCursor(cursor);
+  if (!position) {
+    throw Errors.badRequest("invalid_cursor", "The provided cursor is invalid");
+  }
+  return position;
 }
 
 export function decodeCursor(cursor: string): CursorPosition | null {

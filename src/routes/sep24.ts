@@ -97,6 +97,8 @@ const sep24TransactionResponse: Record<string, unknown> = {
 
 /** Rate-limit route option wired onto SEP-24 deposit/withdraw initiation endpoints (#1290). */
 export const sep24DepositInitiateRateLimit = rateLimited("anchorInit");
+/** Maximum JSON payload accepted by either interactive initiation endpoint. */
+export const SEP24_INIT_BODY_LIMIT_BYTES = 8 * 1024;
 
 export default async function sep24Routes(app: FastifyInstance) {
   // SEP-24 rate limits (#1026). The global budget is 100 requests per window
@@ -117,6 +119,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     {
       preHandler: [app.authenticate, sep24DepositValidationMiddleware],
       ...initLimit,
+      bodyLimit: SEP24_INIT_BODY_LIMIT_BYTES,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 deposit flow with Zod validation",
@@ -160,6 +163,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     {
       preHandler: [app.authenticate, sep24WithdrawValidationMiddleware],
       ...initLimit,
+      bodyLimit: SEP24_INIT_BODY_LIMIT_BYTES,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 withdrawal flow with Zod validation",

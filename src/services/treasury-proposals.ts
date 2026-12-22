@@ -63,7 +63,10 @@ import {
   proposalExpiryDate,
   treasuryProposalExpiryDaysSchema,
 } from "./treasury-proposal-expiry";
-import { assertValidProposalTransition } from "./treasury-validation";
+import {
+  assertProposalExecutionThreshold,
+  assertValidProposalTransition,
+} from "./treasury-validation";
 import {
   parseTreasurySignatures,
   serializeTreasurySignatures,
@@ -794,6 +797,28 @@ export const treasuryProposalsService = {
     });
     if (!proposal) throw Errors.notFound("Treasury proposal not found");
     assertProposalActionable(proposal);
+    if (proposal.status === STATUS.confirmed || proposal.stellarTxHash) {
+      throw Errors.conflict(
+        "already_submitted",
+        "Proposal has already been submitted"
+      );
+    }
+    if (proposal.status === STATUS.failed) {
+      throw Errors.conflict(
+        "proposal_failed",
+        "Proposal is in a failed state and cannot be submitted"
+      );
+    }
+    if (proposal.status === STATUS.rejected) {
+      throw Errors.conflict(
+        "proposal_rejected",
+        "Proposal has been rejected and cannot be submitted"
+      );
+    }
+    assertProposalExecutionThreshold(
+      storedSignatures.length,
+      proposal.threshold
+    );
 
     // Re-build a fresh base envelope so we don't double-up signatures.
     const baseTx = new Transaction(proposal.xdr, config.networkPassphrase);

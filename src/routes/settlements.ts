@@ -35,7 +35,8 @@ import { requireGroupRole } from "../plugins/group-access";
 import { stellar, memoText } from "../services/stellar";
 import { validateSettlementXdr } from "../services/settlement-xdr";
 import { shortCode } from "../services/codes";
-import { audit, auditTx, logActionTx } from "../services/audit";
+import { audit, logActionTx } from "../services/audit";
+import { AuditAction } from "../services/audit-actions";
 import { settlementFailureFields } from "../services/settlement-failure";
 import { rateLimited } from "../lib/rate-limit";
 import {
@@ -321,7 +322,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
         correlationId: req.id,
           actorId: auth.id,
           groupId: expense.groupId,
-          action: "settlement.create",
+          action: AuditAction.SETTLEMENT_CREATE,
           resourceType: "settlement",
           resourceId: settlement.id,
           metadata: {
@@ -437,14 +438,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
           source: "api",
         });
 
-        await auditTx(tx, {
+        await logActionTx(tx, {
         correlationId: req.id,
-          userId: auth.id,
+          actorId: auth.id,
           actorPublicKey: auth.stellarPublicKey,
           groupId,
-          action: "settlement.create",
-          entityType: "settlement",
-          entityId: settlement.id,
+          action: AuditAction.SETTLEMENT_CREATE,
+          resourceType: "settlement",
+          resourceId: settlement.id,
           metadata: {
             from: auth.id,
             to: body.toUserId,
@@ -524,7 +525,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
         await audit({
           userId: auth.id,
           groupId,
-          action: "settlement.idempotent_replay",
+          action: AuditAction.SETTLEMENT_IDEMPOTENT_REPLAY,
           entityType: "settlement",
           entityId: id,
           metadata: { idempotencyKey, endpoint: "POST /settlements/:id/confirm" },
@@ -559,7 +560,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
         correlationId: req.id,
         userId: auth.id,
         groupId: settlementRow.groupId,
-        action: "settlement.confirm.validation_failed",
+        action: AuditAction.SETTLEMENT_CONFIRM_VALIDATION_FAILED,
         entityType: "settlement",
         entityId: id,
         outcome: "failure",
@@ -652,14 +653,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
         if (settlement.status === "failed") {
           // A previously-failed settlement can be re-signed and retried. The
           // retry bookkeeping is reset below so the worker picks it up fresh.
-          await auditTx(tx, {
+          await logActionTx(tx, {
         correlationId: req.id,
-            userId: auth.id,
+            actorId: auth.id,
             actorPublicKey: auth.stellarPublicKey,
             groupId: settlement.groupId,
-            action: "settlement.confirm.retry",
-            entityType: "settlement",
-            entityId: id,
+            action: AuditAction.SETTLEMENT_CONFIRM_RETRY,
+            resourceType: "settlement",
+            resourceId: id,
             metadata: { previousFailure: settlement.failureReason },
           });
         }
@@ -691,14 +692,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
             newStatus: "submitted",
             source: "api",
           });
-          await auditTx(tx, {
+          await logActionTx(tx, {
         correlationId: req.id,
-            userId: auth.id,
+            actorId: auth.id,
             actorPublicKey: auth.stellarPublicKey,
             groupId: settlement.groupId,
-            action: "settlement.confirm",
-            entityType: "settlement",
-            entityId: id,
+            action: AuditAction.SETTLEMENT_CONFIRM,
+            resourceType: "settlement",
+            resourceId: id,
             metadata: { status: "submitted" },
           });
         }
@@ -786,7 +787,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
         correlationId: req.id,
           userId: auth.id,
           groupId: settlementRow.groupId,
-          action: "settlement.execute.validation_failed",
+          action: AuditAction.SETTLEMENT_EXECUTE_VALIDATION_FAILED,
           entityType: "settlement",
           entityId: settlementRow.id,
           outcome: "failure",
@@ -842,14 +843,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
             newStatus: "submitted",
             source: "api",
           });
-          await auditTx(tx, {
+          await logActionTx(tx, {
         correlationId: req.id,
-            userId: auth.id,
+            actorId: auth.id,
             actorPublicKey: auth.stellarPublicKey,
             groupId: settlement.groupId,
-            action: "settlement.execute",
-            entityType: "settlement",
-            entityId: settlement.id,
+            action: AuditAction.SETTLEMENT_EXECUTE,
+            resourceType: "settlement",
+            resourceId: settlement.id,
             metadata: { status: "submitted" },
           });
         }

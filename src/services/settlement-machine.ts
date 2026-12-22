@@ -2,6 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "../db";
 import { AppError, Errors } from "../errors";
 import { logActionTx } from "./audit";
+import { AuditAction } from "./audit-actions";
 import { recordStatusTransitionInTransaction } from "./status-history";
 import { emitEvent, type WebhookEventType } from "./event";
 
@@ -187,7 +188,7 @@ export async function applySettlementTransition(params: ApplySettlementTransitio
       // the actor vocabulary, so a worker's confirmation is recorded as the
       // worker's act even though the row belongs to the payer.
       actorType: source,
-      action: "settlement.status_changed",
+      action: AuditAction.SETTLEMENT_STATUS_CHANGED,
       resourceType: "settlement",
       resourceId: settlementId,
       correlationId: correlationId ?? (source === "worker" ? `job_settlement_${settlementId}` : null),

@@ -150,6 +150,8 @@ export const sep24TransactionsQuerySchema = paginationQuerySchema.extend({
   account: stellarPublicKeySchema.optional(),
   status: sep24StatusSchema.optional(),
   lang: sep24LangSchema.optional(),
+  no_older_than: z.coerce.date().optional(),
+  paging_id: z.string().min(1).max(512).optional(),
   ...dateRangeQueryShape,
 });
 

@@ -26,6 +26,7 @@ import {
   buildPage,
   cursorFilter,
   cursorOrderBy,
+  decodeCursor,
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
@@ -314,6 +315,8 @@ export default async function sep24Routes(app: FastifyInstance) {
         status,
         startDate,
         endDate,
+        no_older_than,
+        paging_id,
       } = parseSep24TransactionHistoryQuery(req.query);
 
       if (account && account !== auth.stellarPublicKey) {
@@ -322,7 +325,22 @@ export default async function sep24Routes(app: FastifyInstance) {
         );
       }
 
-      const position = requireCursor(cursor);
+      let pagingPosition = paging_id ? decodeCursor(paging_id) : null;
+      if (
+        paging_id &&
+        !pagingPosition &&
+        typeof prisma.anchorSession.findFirst === "function"
+      ) {
+        const pagingRow = await prisma.anchorSession.findFirst({
+          where: {
+            userId: auth.id,
+            OR: [{ id: paging_id }, { externalTransactionId: paging_id }],
+          },
+          select: { id: true, createdAt: true },
+        });
+        pagingPosition = pagingRow ?? null;
+      }
+      const position = requireCursor(cursor) ?? pagingPosition;
 
       // The `kind` filter is the view's normalisation written as a query, not
       // the stored column read literally: `toSep24Kind` treats anything other
@@ -337,7 +355,14 @@ export default async function sep24Routes(app: FastifyInstance) {
           : kind === "withdrawal"
             ? { kind: "withdrawal" }
             : { kind: { not: "withdrawal" } };
-      const createdAt = dateRangeWhere({ startDate, endDate });
+      let createdAt = dateRangeWhere({ startDate, endDate });
+      if (no_older_than) {
+        const lowerBound =
+          createdAt?.gte && createdAt.gte > no_older_than
+            ? createdAt.gte
+            : no_older_than;
+        createdAt = { ...(createdAt ?? {}), gte: lowerBound };
+      }
       const cursorScope = cursorFilter(position, order);
       const filters = [
         { userId: auth.id },

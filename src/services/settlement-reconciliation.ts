@@ -2,6 +2,7 @@ import { prisma } from "../db";
 import { config } from "../config";
 import { stellar } from "./stellar";
 import { audit } from "./audit";
+import { AuditAction } from "./audit-actions";
 import { AppError, Errors } from "../errors";
 import { applySettlementTransition } from "./settlement-machine";
 import type { CorrelationContext } from "../lib/correlation";
@@ -174,7 +175,7 @@ export async function reconcileSingleSettlement(
           userId: null,
           groupId: settlement.groupId,
           actorType: "worker",
-          action: "settlement.verification_failed",
+          action: AuditAction.SETTLEMENT_VERIFICATION_FAILED,
           entityType: "settlement",
           entityId: settlement.id,
           outcome: "failure",
@@ -209,7 +210,7 @@ export async function reconcileSingleSettlement(
       userId: null,
       groupId: settlement.groupId,
       actorType: "worker",
-      action: "settlement.completed",
+      action: AuditAction.SETTLEMENT_COMPLETED,
       entityType: "settlement",
       entityId: settlement.id,
       metadata: { stellarTxHash: hash },
@@ -234,7 +235,7 @@ export async function reconcileSingleSettlement(
     userId: null,
     groupId: settlement.groupId,
     actorType: "worker",
-    action: "settlement.failed",
+    action: AuditAction.SETTLEMENT_FAILED,
     entityType: "settlement",
     entityId: settlement.id,
     metadata: { stellarTxHash: hash, reason: "transaction_failed" },
@@ -320,7 +321,7 @@ async function handleTransactionNotFound(
       userId: null,
       groupId: settlement.groupId,
       actorType: "worker",
-      action: "settlement.failed",
+      action: AuditAction.SETTLEMENT_FAILED,
       entityType: "settlement",
       entityId: settlement.id,
       outcome: "failure",

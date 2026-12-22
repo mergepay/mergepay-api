@@ -1,12 +1,12 @@
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../db";
-import { stellarAccountIdSchema } from "../lib/stellar-validation";
 import { Errors } from "../errors";
-import { buildChallenge, verifyChallenge } from "../services/sep10";
-import { signToken, requireUser } from "../plugins/auth";
+import { authenticateChallenge, buildChallenge } from "../services/sep10";
+import { signToken, requireUser, classifySep10Error } from "../plugins/auth";
 import { serializeUser } from "../serializers";
 import { audit } from "../services/audit";
+import { auditTrail } from "../middleware/audit";
 import {
   RefreshTokenError,
   issueRefreshToken,
@@ -15,8 +15,13 @@ import {
   unauthorizedForRefresh,
 } from "../services/refresh-token";
 import { rateLimited } from "../lib/rate-limit";
-import { sep10VerifyRequestSchema } from "../validations/sep10";
-import { openApiBody, openApiEnvelope } from "../lib/openapi";
+import {
+  sep10ChallengeRequestSchema,
+  sep10QuerySchema,
+  sep10VerifyRequestSchema,
+  validateSep10DomainClaims,
+} from "../validations/sep10";
+import { openApiBody, openApiEnvelope, openApiErrorResponses, openApiOkResponse, openApiResponse } from "../lib/openapi";
 
 function shortName(pk: string): string {
   return `${pk.slice(0, 4)}…${pk.slice(-4)}`;
@@ -31,8 +36,20 @@ export default async function authRoutes(app: FastifyInstance) {
   // user yet, and the wallet's public key must never become a bucket key,
   // because differing 429 behaviour would then reveal whether an account is
   // known to the API.
+  // Their separate policy prefixes keep challenge traffic from spending the
+  // tighter verification budget.
   const challengeLimit = rateLimited("authChallenge");
   const verifyLimit = rateLimited("authVerify");
+  const refreshLimit = rateLimited("authRefresh");
+
+  // Every body on this plugin is annotated with `enforce: false`: ajv is left
+  // describing the payload for the OpenAPI spec but not policing it, so a
+  // rejected body always comes back as one VALIDATION_ERROR carrying the
+  // message and `issues` the handler's Zod parse defined, rather than Fastify
+  // pre-empting it with ajv's wording on a subset of rules. The type keywords
+  // are kept — they are what makes the spec describe field types — and ajv's
+  // coercion is off factory-wide (see src/app.ts), so the value Zod judges is
+  // the value the client actually sent.
 
   app.post(
     "/auth/challenge",
@@ -43,21 +60,26 @@ export default async function authRoutes(app: FastifyInstance) {
         summary: "Request SEP-10 challenge",
         description:
           "Builds an unsigned SEP-10 challenge transaction for the specified account, to be signed by the client wallet.",
-        body: openApiBody(z.object({ account: stellarAccountIdSchema })),
+        body: {
+          ...openApiBody(sep10ChallengeRequestSchema, { enforce: false }),
+        },
         response: {
           200: {
+            description: "Challenge issued",
             type: "object",
             additionalProperties: true,
             properties: {
-              transaction: { type: "string" },
-              networkPassphrase: { type: "string" },
+              transaction: { type: "string", example: "AAAAAgAAAAB..." },
+              networkPassphrase: { type: "string", example: "Test SDF Network ; September 2015" },
             },
           },
+          ...openApiErrorResponses(400, 429),
         },
       },
     },
     async (req) => {
-      const body = z.object({ account: stellarAccountIdSchema }).parse(req.body);
+      sep10QuerySchema.parse(req.query);
+      const body = sep10ChallengeRequestSchema.parse(req.body);
       return buildChallenge(body.account);
     }
   );
@@ -70,29 +92,49 @@ export default async function authRoutes(app: FastifyInstance) {
         tags: ["Auth"],
         summary: "Verify SEP-10 challenge transaction",
         description:
-          "Verifies the client signature on a SEP-10 challenge transaction and issues JWT access and refresh tokens.",
-        body: openApiBody(sep10VerifyRequestSchema),
+          "Verifies the client signature on a SEP-10 challenge transaction and issues JWT access and refresh tokens. The optional `home_domain` must name the domain this server authenticates; `client_domain` is not supported here and is rejected rather than ignored.",
+        body: {
+          ...openApiBody(sep10VerifyRequestSchema, { enforce: false }),
+        },
         response: {
           200: {
+            description: "Authenticated",
             type: "object",
             additionalProperties: true,
             properties: {
-              token: { type: "string" },
-              refreshToken: { type: "string" },
-              refreshTokenExpiresAt: { type: "string" },
-              user: { type: "object", additionalProperties: true },
+              token: { type: "string", example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." },
+              refreshToken: { type: "string", example: "rt_3f9d2f1c8b..." },
+              refreshTokenExpiresAt: { type: "string", format: "date-time", example: "2026-12-23T13:00:00.000Z" },
+              user: { type: "object", additionalProperties: true, example: { id: "usr_123", stellarPublicKey: "GABC...XYZ", displayName: "GABC…WXYZ" } },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
     async (req) => {
-      const parsed = sep10VerifyRequestSchema.safeParse(req.body);
-      if (!parsed.success) {
-        throw Errors.badRequest("invalid_sep10_request", parsed.error.issues.map((issue) => issue.message).join("; "));
+      sep10QuerySchema.parse(req.query);
+      const body = sep10VerifyRequestSchema.parse(req.body);
+
+      validateSep10DomainClaims(body);
+
+      let verifiedChallenge: { account: string; challengeHash: string };
+      try {
+        verifiedChallenge = await authenticateChallenge(body.transaction);
+      } catch (err) {
+        const classified = classifySep10Error(err);
+        req.log.warn(
+          {
+            authFailure: "sep10_verify_failed",
+            errorCode: classified.code,
+            errorMessage: classified.message,
+            ip: req.ip,
+          },
+          "SEP-10 challenge verification failed"
+        );
+        throw classified;
       }
-      const body = parsed.data;
-      const publicKey = await verifyChallenge(body.transaction);
+      const { account: publicKey, challengeHash } = verifiedChallenge;
 
       const user = await prisma.user.upsert({
         where: { stellarPublicKey: publicKey },
@@ -103,13 +145,17 @@ export default async function authRoutes(app: FastifyInstance) {
         },
       });
 
-      // The claims contract is unchanged by SEP-10 hardening: verification
-      // still yields a public key, and the session is still minted here.
-      const token = signToken({ id: user.id, stellarPublicKey: publicKey });
+      // Session claims are unchanged; SEP-10 adds only `jti`, the hash of the
+      // challenge this login redeemed.
+      const token = signToken(
+        { id: user.id, stellarPublicKey: publicKey },
+        { jwtid: challengeHash }
+      );
       // A fresh family per login, so revoking one compromised session does
       // not sign the user out of their other devices.
       const refresh = await issueRefreshToken(user.id);
       await audit({
+        correlationId: req.id,
         userId: user.id,
         action: "auth.verify",
         entityType: "user",
@@ -130,32 +176,38 @@ export default async function authRoutes(app: FastifyInstance) {
   /**
    * Exchange a refresh token for a new access token and a new refresh token.
    *
-   * Rate-limited like verification: this mints a session, so it deserves the
-   * same brute-force budget as the endpoint it stands in for. Every rejection
-   * — malformed, unknown, expired, revoked, or reused — returns the same 401,
-   * because distinguishing them would let a caller probe the token store.
+   * Rate-limited like verification: this mints a session, so it deserves a
+   * verification-strength brute-force budget. It has its own bucket so token
+   * rotation does not consume the SEP-10 login verification allowance. Every
+   * rejection — malformed, unknown, expired, revoked, or reused — returns the
+   * same 401, because distinguishing them would let a caller probe the token
+   * store.
    */
   app.post(
     "/auth/refresh",
     {
-      ...verifyLimit,
+      ...refreshLimit,
       schema: {
         tags: ["Auth"],
         summary: "Exchange refresh token for access token",
         description:
           "Exchanges a valid refresh token for a new access token and rotated refresh token.",
-        body: openApiBody(z.object({ refreshToken: z.string().min(1).max(512) })),
+        body: {
+          ...openApiBody(z.object({ refreshToken: z.string().min(1).max(512) }), { enforce: false }),
+        },
         response: {
           200: {
+            description: "Tokens refreshed",
             type: "object",
             additionalProperties: true,
             properties: {
-              token: { type: "string" },
-              refreshToken: { type: "string" },
-              refreshTokenExpiresAt: { type: "string" },
+              token: { type: "string", example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." },
+              refreshToken: { type: "string", example: "rt_new_abc123..." },
+              refreshTokenExpiresAt: { type: "string", format: "date-time", example: "2026-12-23T13:00:00.000Z" },
               user: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 429),
         },
       },
     },
@@ -173,6 +225,7 @@ export default async function authRoutes(app: FastifyInstance) {
           // two parties, and the whole family has just been revoked.
           if (err.reason === "reused") {
             await audit({
+        correlationId: req.id,
               action: "auth.refresh.reuse_detected",
               entityType: "refresh_token",
               entityId: "redacted",
@@ -193,6 +246,7 @@ export default async function authRoutes(app: FastifyInstance) {
       });
 
       await audit({
+        correlationId: req.id,
         userId: user.id,
         action: "auth.refresh",
         entityType: "user",
@@ -220,19 +274,19 @@ export default async function authRoutes(app: FastifyInstance) {
   app.post(
     "/auth/logout",
     {
+      // Keyed by IP on `onRequest`: the handler deliberately answers `ok` for
+      // an absent or invalid token, so there is no identity to key by, and
+      // every accepted call revokes a user's refresh tokens and writes an
+      // audit row.
+      ...rateLimited("authLogout"),
       schema: {
         tags: ["Auth"],
         summary: "Log out user session",
         description:
           "Revokes active refresh tokens associated with the authenticated session.",
         response: {
-          200: {
-            type: "object",
-            additionalProperties: true,
-            properties: {
-              ok: { type: "boolean" },
-            },
-          },
+          ...openApiOkResponse(),
+          ...openApiErrorResponses(401, 429),
         },
       },
     },
@@ -245,6 +299,7 @@ export default async function authRoutes(app: FastifyInstance) {
         const auth = requireUser(req);
         await revokeAllForUser(auth.id);
         await audit({
+        correlationId: req.id,
           userId: auth.id,
           action: "auth.logout",
           entityType: "user",
@@ -267,7 +322,10 @@ export default async function authRoutes(app: FastifyInstance) {
         tags: ["Auth"],
         summary: "Get current user profile",
         description: "Returns the profile of the currently authenticated user.",
-        response: openApiEnvelope("user"),
+        response: {
+          ...openApiEnvelope("user"),
+          ...openApiErrorResponses(401, 404),
+        },
       },
     },
     async (req) => {
@@ -282,17 +340,37 @@ export default async function authRoutes(app: FastifyInstance) {
     "/me",
     {
       preHandler: [app.authenticate],
+      // The profile write is the whole state change here, so the audit record
+      // comes from the middleware (issue #914): it runs after the reply is
+      // delivered, keeps the write off the latency path, and carries the actor,
+      // the target user, and the *names* of the fields that were sent — field
+      // names are not values, so nothing the caller wrote is copied into the
+      // trail.
+      onResponse: auditTrail({
+        action: "user.profile.update",
+        resourceType: "user",
+        resourceId: (req) => req.user?.id ?? null,
+        metadata: (req) => ({
+          fields: Object.keys((req.body as Record<string, unknown>) ?? {}),
+        }),
+      }),
       schema: {
         tags: ["Auth"],
         summary: "Update current user profile",
         description: "Updates user profile fields such as display name and avatar URL.",
-        body: openApiBody(
-          z.object({
-            displayName: z.string().min(1).max(40).optional(),
-            avatarUrl: z.string().url().nullable().optional(),
-          })
-        ),
-        response: openApiEnvelope("user"),
+        body: {
+          ...openApiBody(
+            z.object({
+              displayName: z.string().min(1).max(40).optional(),
+              avatarUrl: z.string().url().nullable().optional(),
+            }),
+            { enforce: false }
+          ),
+        },
+        response: {
+          ...openApiEnvelope("user"),
+          ...openApiErrorResponses(400, 401, 404),
+        },
       },
     },
     async (req) => {

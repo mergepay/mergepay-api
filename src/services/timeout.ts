@@ -9,8 +9,10 @@
 import { AppError, Errors } from "../errors";
 import {
   ProviderError,
+  retryAfterSeconds,
   type ProviderFailureCategory,
 } from "../lib/provider-error";
+import { mapHorizonError } from "./horizon-errors";
 
 // ─── Error types ────────────────────────────────────────────────────────────
 
@@ -53,12 +55,19 @@ export class TransportError extends Error {
  * Wraps an async operation with a bounded timeout using AbortController.
  *
  * The `signal` is passed to the operation so it can cancel in-flight I/O.
- * If the timeout fires before the operation completes, the operation is
+ * If the timeout fires before the operation completes, the promise is
  * rejected with a `TimeoutError`.
  *
  * @param operation - A human-readable label for the operation (used in errors and logs).
  * @param timeoutMs - Maximum time in milliseconds before the operation is aborted.
  * @param fn - The actual async work, receiving the AbortSignal.
+ * @returns Whatever `fn` resolves to, provided it beats the deadline.
+ * @throws {TimeoutError} when `timeoutMs` elapses first, or when `fn` rejects
+ *   with an `AbortError` (the abort was ours).
+ * @throws {TransportError} wrapping any unrecognized rejection from `fn`, so
+ *   callers can classify a socket/DNS failure without string-matching.
+ * @throws Re-throws an `AppError` from `fn` unchanged — a deliberate upstream
+ *   answer is not a transport problem.
  */
 export async function withTimeout<T>(
   operation: string,
@@ -88,8 +97,12 @@ export async function withTimeout<T>(
           reject(new TimeoutError(operation, timeoutMs));
           return;
         }
-        // Re-throw AppError instances as-is (they are intentional business errors)
-        if (err && typeof err === "object" && "statusCode" in err && "code" in err) {
+        // Re-throw AppError instances and Horizon response errors as-is
+        if (
+          err &&
+          typeof err === "object" &&
+          (("statusCode" in err && "code" in err) || "response" in err || "status" in err)
+        ) {
           reject(err);
           return;
         }
@@ -240,26 +253,6 @@ function statusOf(error: unknown): number | null {
  * SDK error. These are safe provider identifiers — the only part of an
  * upstream error allowed to survive into a client message or ordinary log.
  */
-function resultCodesOf(error: unknown): string[] | null {
-  if (!error || typeof error !== "object") return null;
-  const data = (error as {
-    response?: { data?: { extras?: { result_codes?: unknown }; result_codes?: unknown } };
-  }).response?.data;
-  const raw = data?.extras?.result_codes ?? data?.result_codes;
-  if (!raw || typeof raw !== "object") return null;
-  const values = Object.values(raw).flatMap((value) => {
-    // `operations` arrives as an array of code strings; anything else that is
-    // not a plain string is dropped rather than stringified.
-    if (Array.isArray(value)) {
-      return value.filter(
-        (entry): entry is string => typeof entry === "string",
-      );
-    }
-    return typeof value === "string" ? [value] : [];
-  });
-  return values.length > 0 ? values : null;
-}
-
 export interface ProviderCallContext {
   /** Stable provider identifier, e.g. "horizon" or "anchor". */
   provider: string;
@@ -290,12 +283,18 @@ export function toProviderError(
   if (error instanceof TimeoutError) {
     return new ProviderError({ ...ctx, message: ctx.fallbackMessage, category: "timeout" });
   }
-  if (error instanceof TransportError) {
+  if (error instanceof TransportError && statusOf(error.cause) === null) {
     return new ProviderError({ ...ctx, message: ctx.fallbackMessage, category: "transport" });
   }
 
-  const codes = resultCodesOf(error);
-  const status = statusOf(error);
+  // withTimeout wraps unknown SDK failures as TransportError. Preserve the
+  // underlying HTTP response so rate limits and their headers are not lost.
+  const upstreamError = error instanceof TransportError && statusOf(error.cause) !== null
+    ? error.cause
+    : error;
+  const horizonMapping = ctx.provider === "horizon" ? mapHorizonError(upstreamError) : null;
+  const codes = horizonMapping?.resultCodes ?? null;
+  const status = statusOf(upstreamError);
   const category: ProviderFailureCategory = codes
     ? "rejected"
     : status === 429
@@ -309,8 +308,20 @@ export function toProviderError(
   return new ProviderError({
     provider: ctx.provider,
     operation: ctx.operation,
-    message: ctx.fallbackMessage,
+    // A recognized ledger rejection gets the mapping's descriptive message;
+    // everything else keeps the caller's generic fallback text.
+    message: horizonMapping?.message ?? ctx.fallbackMessage,
     category,
     detail: codes ?? undefined,
+    ...(horizonMapping
+      ? {
+          status: horizonMapping.status,
+          errorCode: horizonMapping.code,
+          details: { hint: horizonMapping.hint, resultCodes: horizonMapping.resultCodes },
+        }
+      : {}),
+    retryAfterSeconds: category === "rate_limited" && ctx.provider === "horizon"
+      ? retryAfterSeconds(upstreamError)
+      : undefined,
   });
 }

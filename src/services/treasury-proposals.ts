@@ -46,11 +46,32 @@
 import { Keypair, Transaction } from "@stellar/stellar-sdk";
 import { Prisma } from "@prisma/client";
 import { config } from "../config";
+import {
+  runSignatureTransaction,
+  SubmissionFailure,
+  submitTreasuryTransaction,
+} from "./treasury-submission";
 import { Errors } from "../errors";
 import { prisma } from "../db";
 import { stellar } from "./stellar";
-import { auditTx } from "./audit";
+import { buildTreasuryPaymentXdr } from "./treasury-stellar";
+import { audit, auditMultisigActionTx, logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
+import { emitEvent, type MergepayEvent } from "./event";
+import {
+  assertProposalActionable,
+  proposalExpiryDate,
+  treasuryProposalExpiryDaysSchema,
+} from "./treasury-proposal-expiry";
+import {
+  assertProposalExecutionThreshold,
+  assertValidProposalTransition,
+} from "./treasury-validation";
+import {
+  parseTreasurySignatures,
+  serializeTreasurySignatures,
+  type StoredTreasurySignature,
+} from "../schemas/json-metadata";
 
 export interface CreateProposalParams {
   groupId: string;
@@ -61,6 +82,9 @@ export interface CreateProposalParams {
   assetCode: string;
   assetIssuer: string | null;
   memo: string | null;
+  expiresInDays?: number;
+  /** Per-request correlation id recorded on the audit row. */
+  correlationId?: string | null;
 }
 
 export interface SignatureSubmission {
@@ -68,10 +92,29 @@ export interface SignatureSubmission {
   signature: string; // base64-encoded 64-byte ed25519 signature
 }
 
-interface StoredSignature {
-  publicKey: string;
-  signature: string;
-  signedAt: string;
+function classifyProposalBuildError(error: unknown): Error {
+  if (error instanceof Error && error.name === "AppError") return error;
+
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  if (message.includes("threshold") || message.includes("signer")) {
+    return Errors.badRequest(
+      "multisig_configuration_invalid",
+      "The treasury multisig configuration cannot authorize this proposal"
+    );
+  }
+  if (message.includes("sequence") || message.includes("bad_seq")) {
+    return Errors.badRequest(
+      "multisig_sequence_invalid",
+      "The treasury account sequence is not valid for this proposal"
+    );
+  }
+  if (message.includes("unique constraint") || message.includes("p2002")) {
+    return Errors.conflict(
+      "proposal_duplicate",
+      "A matching treasury proposal already exists"
+    );
+  }
+  return Errors.upstream("The treasury proposal could not be built");
 }
 
 const STATUS = {
@@ -80,7 +123,58 @@ const STATUS = {
   submitted: "submitted",
   confirmed: "confirmed",
   failed: "failed",
+  rejected: "rejected",
 } as const;
+
+async function persistSubmissionFailure(
+  args: {
+    proposalId: string;
+    groupId: string;
+    userId: string;
+    actorPublicKey?: string | null;
+    correlationId?: string | null;
+  },
+  failure: SubmissionFailure
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM treasury_proposals WHERE id = ${args.proposalId} FOR UPDATE`;
+    const proposal = await tx.treasuryProposal.findUnique({
+      where: { id: args.proposalId },
+    });
+    // A concurrent signer may have committed between rollback and this lock.
+    if (
+      !proposal ||
+      proposal.groupId !== args.groupId ||
+      (proposal.status !== STATUS.pending && proposal.status !== STATUS.awaitingSignatures) ||
+      proposal.updatedAt?.getTime() !== failure.version?.getTime()
+    ) return;
+
+    const signatureCount = Array.isArray(proposal.signatures)
+      ? proposal.signatures.length
+      : 0;
+    await tx.treasuryProposal.update({
+      where: { id: proposal.id },
+      data: { status: STATUS.failed, failureReason: failure.failureReason },
+    });
+    await auditMultisigActionTx(tx, {
+      userId: args.userId,
+      groupId: proposal.groupId,
+      actorPublicKey: failure.actorPublicKey,
+      correlationId: args.correlationId ?? null,
+      action: AuditAction.TREASURY_PROPOSAL_FAILED,
+      proposalId: proposal.id,
+      outcome: "failure",
+      metadata: {
+        txHash: proposal.txHash,
+        signatureCount,
+        threshold: proposal.threshold,
+        reason: failure.rejection.code,
+        previousStatus: proposal.status,
+        status: STATUS.failed,
+      },
+    });
+  });
+}
 
 export const treasuryProposalsService = {
   /**
@@ -111,36 +205,60 @@ export const treasuryProposalsService = {
       );
     }
 
-    const treasuryAcct = await stellar.loadAccount(
-      treasury.treasuryAccountPublicKey
-    );
-    if (!treasuryAcct.exists) {
-      throw Errors.badRequest(
-        "treasury_unfunded",
-        "Treasury account is not funded on the Stellar network"
+    let xdr: string;
+    let txHash: string;
+    try {
+      const treasuryAcct = await stellar.loadAccount(
+        treasury.treasuryAccountPublicKey
       );
+      if (!treasuryAcct.exists) {
+        throw Errors.badRequest(
+          "treasury_unfunded",
+          "Treasury account is not funded on the Stellar network"
+        );
+      }
+
+      const textMemo = params.memo ?? `MP:${shortCodeRunes()}`;
+      xdr = buildTreasuryPaymentXdr({
+        sourcePublicKey: treasury.treasuryAccountPublicKey,
+        sourceSequence: treasuryAcct.sequence,
+        destination: params.destination,
+        asset: { code: params.assetCode, issuer: params.assetIssuer },
+        amount: params.amount,
+        memoCode: textMemo,
+      });
+
+      const baseTx = new Transaction(xdr, config.networkPassphrase);
+      txHash = baseTx.hash().toString("hex");
+    } catch (error) {
+      const classified = classifyProposalBuildError(error);
+      await audit({
+        correlationId: params.correlationId ?? null,
+        userId: params.creatorId,
+        groupId: params.groupId,
+        // The attempt is still the creator's, even though no proposal row
+        // exists to hold their key — issue #924 asks every multisig audit
+        // record to name the actor who acted.
+        actorPublicKey: params.creatorPublicKey,
+        action: AuditAction.TREASURY_PROPOSAL_FAILED,
+        entityType: "treasury_proposal_build",
+        entityId: `${params.groupId}:${params.creatorId}`,
+        outcome: "failure",
+        metadata: { errorCode: classified instanceof Error ? classified.name : "unknown" },
+      });
+      throw classified;
     }
-
-    const textMemo = params.memo ?? `MP:${shortCodeRunes()}`;
-    const xdr = stellar.buildPayment({
-      sourcePublicKey: treasury.treasuryAccountPublicKey,
-      sourceSequence: treasuryAcct.sequence,
-      destination: params.destination,
-      asset: { code: params.assetCode, issuer: params.assetIssuer },
-      amount: params.amount,
-      memoCode: textMemo,
-    });
-
-    // Compute the transaction hash so approvals can be bound to this exact
-    // intent. The hash is deterministic from the unsigned envelope bytes and
-    // the network passphrase.
-    const baseTx = new Transaction(xdr, config.networkPassphrase);
-    const txHash = baseTx.hash().toString("hex");
 
     const initialStatus =
       threshold > 1 ? STATUS.awaitingSignatures : STATUS.pending;
+    const expiresInDays = treasuryProposalExpiryDaysSchema.parse(
+      params.expiresInDays ?? config.TREASURY_PROPOSAL_EXPIRY_DAYS
+    );
+    const expiresAt = proposalExpiryDate(expiresInDays, new Date());
 
-    const proposal = await prisma.$transaction(async (tx) => {
+    let proposal;
+    try {
+      proposal = await prisma.$transaction(async (tx) => {
       const created = await tx.treasuryProposal.create({
         data: {
           groupId: params.groupId,
@@ -148,24 +266,70 @@ export const treasuryProposalsService = {
           xdr,
           txHash,
           threshold,
-          signatures: [] as any,
+          signatures: serializeTreasurySignatures([]),
           status: initialStatus,
+          expiresAt,
         },
       });
-      await auditTx(tx, {
+      await auditMultisigActionTx(tx, {
         userId: params.creatorId,
         groupId: params.groupId,
+        actorPublicKey: params.creatorPublicKey,
+        correlationId: params.correlationId ?? null,
         action: AuditAction.TREASURY_PROPOSAL_CREATED,
-        entityType: "treasury_proposal",
-        entityId: created.id,
+        proposalId: created.id,
         metadata: {
+          sourceAccount: treasury.treasuryAccountPublicKey,
+          // The hash of the exact unsigned envelope this proposal binds every
+          // later approval to. Recorded at creation so the audit trail can be
+          // tied to the on-chain intent without re-deriving it from the XDR.
+          txHash: created.txHash,
           destination: params.destination,
           amount: params.amount,
           assetCode: params.assetCode,
+          assetIssuer: params.assetIssuer,
           threshold,
+          expiresAt: created.expiresAt ? new Date(created.expiresAt).toISOString() : null,
         },
       });
-      return created;
+        return created;
+      });
+    } catch (error) {
+      const classified = classifyProposalBuildError(error);
+      await audit({
+        correlationId: params.correlationId ?? null,
+        userId: params.creatorId,
+        groupId: params.groupId,
+        actorPublicKey: params.creatorPublicKey,
+        action: AuditAction.TREASURY_PROPOSAL_FAILED,
+        entityType: "treasury_proposal_build",
+        entityId: `${params.groupId}:${params.creatorId}`,
+        outcome: "failure",
+        metadata: { errorCode: classified instanceof Error ? classified.name : "unknown" },
+      });
+      throw classified;
+    }
+
+    announceTreasuryProposalEvent({
+      eventType: "treasury.proposal.created",
+      groupId: params.groupId,
+      userId: params.creatorId,
+      payload: {
+        proposalId: proposal.id,
+        groupId: params.groupId,
+        creatorId: params.creatorId,
+        status: proposal.status,
+        txHash: proposal.txHash,
+        threshold: proposal.threshold,
+        signatureCount: 0,
+        destination: params.destination,
+        amount: params.amount,
+        assetCode: params.assetCode,
+        assetIssuer: params.assetIssuer,
+        expiresAt: proposal.expiresAt
+          ? new Date(proposal.expiresAt).toISOString()
+          : null,
+      },
     });
 
     return { proposal, xdr, networkPassphrase: config.networkPassphrase };
@@ -199,17 +363,27 @@ export const treasuryProposalsService = {
     signedXdr: string;
     /** The authenticated user ID submitting the signature. */
     userId: string;
+    /**
+     * Stellar public key of the authenticated submitter, supplied by the
+     * route from the verified session. Used as the actor's key on the
+     * submission/failure rows when the caller carries no live on-chain
+     * weight of their own (public material only — issue #924).
+     */
+    actorPublicKey?: string | null;
+    /** Per-request correlation id recorded on every audit row the call writes. */
+    correlationId?: string | null;
   }): Promise<{
     status: string;
     signatureCount: number;
     threshold: number;
     stellarTxHash: string | null;
   }> {
-    return prisma.$transaction(
-      async (tx) => {
+    const events: MergepayEvent[] = [];
+    const result = await runSignatureTransaction(() =>
+      prisma.$transaction(
+        async (tx) => {
         // Lock the proposal row for the duration of this transaction.
-        // `findUnique` with `SELECT ... FOR UPDATE` prevents concurrent
-        // signers from reading stale data.
+        await tx.$queryRaw`SELECT id FROM treasury_proposals WHERE id = ${args.proposalId} FOR UPDATE`;
         const proposal = await tx.treasuryProposal.findUnique({
           where: { id: args.proposalId },
           select: {
@@ -220,12 +394,16 @@ export const treasuryProposalsService = {
             threshold: true,
             signatures: true,
             status: true,
+            expiresAt: true,
+            createdAt: true,
+            updatedAt: true,
           },
         });
         if (!proposal) throw Errors.notFound("Treasury proposal not found");
         if (proposal.groupId !== args.groupId) {
           throw Errors.notFound("Treasury proposal not found");
         }
+        assertProposalActionable(proposal);
         if (
           proposal.status === STATUS.confirmed ||
           proposal.status === STATUS.submitted
@@ -239,6 +417,12 @@ export const treasuryProposalsService = {
           throw Errors.conflict(
             "proposal_failed",
             "Proposal is in a failed state and cannot accept signatures"
+          );
+        }
+        if (proposal.status === STATUS.rejected) {
+          throw Errors.conflict(
+            "proposal_rejected",
+            "Proposal has been rejected and cannot accept signatures"
           );
         }
 
@@ -305,9 +489,11 @@ export const treasuryProposalsService = {
         }
 
         // Verify each signature corresponds to a group member's public key.
-        const stored: StoredSignature[] = (proposal.signatures as any) ?? [];
+        const stored: StoredTreasurySignature[] = parseTreasurySignatures(
+          proposal.signatures
+        );
         const existingKeys = new Set(stored.map((s) => s.publicKey));
-        const verified: StoredSignature[] = [...stored];
+        const verified: StoredTreasurySignature[] = [...stored];
         const now = new Date().toISOString();
 
         const memberList = [...memberSet];
@@ -322,7 +508,7 @@ export const treasuryProposalsService = {
           .filter((v): v is { pk: string; kp: Keypair } => v !== null);
         const memberByPk = new Map(memberKeypairs.map((v) => [v.pk, v.kp]));
 
-        for (const decorated of submitted.signatures as any[]) {
+        for (const decorated of submitted.signatures) {
           const hint: Buffer = decorated.hint();
           const signature: Buffer = decorated.signature();
           const signatureBase64 = signature.toString("base64");
@@ -412,10 +598,57 @@ export const treasuryProposalsService = {
         await tx.treasuryProposal.update({
           where: { id: proposal.id },
           data: {
-            signatures: verified as any,
+            signatures: serializeTreasurySignatures(verified),
             status: meetsThreshold ? STATUS.submitted : STATUS.awaitingSignatures,
           },
         });
+
+        // Signature persistence, proposal status, and audit records must
+        // commit together. A failed audit write must roll back the mutation.
+        for (const signature of verified.slice(stored.length)) {
+          const pk = signature.publicKey;
+          const signerUserId = memberUserIds.get(pk) ?? null;
+          await logActionTx(tx, {
+            actorId: signerUserId,
+            groupId: proposal.groupId,
+            actorPublicKey: pk,
+            correlationId: args.correlationId ?? null,
+            action: AuditAction.TREASURY_PROPOSAL_SIGNED,
+            resourceType: "treasury_proposal",
+            resourceId: proposal.id,
+            outcome: "success",
+            metadata: {
+              // Proposal id and signing timestamp are mirrored into metadata
+              // alongside the actor key so every audit row is self-contained
+              // when queried by action or proposal (#1064).
+              proposalId: proposal.id,
+              timestamp: signature.signedAt ?? now,
+              signerPublicKey: pk,
+              previousSignatureCount: stored.length,
+              previousStatus: proposal.status,
+              status: meetsThreshold ? STATUS.submitted : STATUS.awaitingSignatures,
+              // The transaction the signature is bound to — the same hash
+              // every approval is verified against.
+              txHash: proposal.txHash,
+              signatureCount: verified.length,
+              threshold: proposal.threshold,
+            },
+          });
+          events.push({
+            eventType: "treasury.proposal.signed",
+            groupId: proposal.groupId,
+            userId: signerUserId ?? undefined,
+            payload: {
+              proposalId: proposal.id,
+              groupId: proposal.groupId,
+              signerPublicKey: pk,
+              txHash: proposal.txHash,
+              signatureCount: verified.length,
+              threshold: proposal.threshold,
+              status: meetsThreshold ? STATUS.submitted : STATUS.awaitingSignatures,
+            },
+          });
+        }
 
         if (!meetsThreshold) {
           return {
@@ -426,27 +659,109 @@ export const treasuryProposalsService = {
           };
         }
 
-        // Signature persistence, proposal status, and audit records must
-        // commit together. A failed audit write must roll back the mutation.
-        for (const pk of verified.slice(stored.length).map((s) => s.publicKey)) {
-          await auditTx(tx, {
-            groupId: proposal.groupId,
-            action: AuditAction.TREASURY_PROPOSAL_SIGNED,
-            entityType: "treasury_proposal",
-            entityId: proposal.id,
-            metadata: {
-              signerPublicKey: pk,
-              signatureCount: verified.length,
-              threshold: proposal.threshold,
-            },
-          });
-        }
-
         // Merge all verified signatures onto the base envelope, then submit.
-        return await this.mergeAndSubmit(tx, proposal.id, verified);
-      },
-      { timeout: 15_000 }
+        const submitResult = await this.mergeAndSubmit(
+          tx,
+          proposal.id,
+          verified,
+          // The row records `args.userId` as the actor, so the key must be
+          // that same caller's; the last verified signature is only a
+          // fallback for callers that supply no key of their own.
+          args.actorPublicKey ?? verified.at(-1)?.publicKey ?? null,
+          args.userId,
+          proposal.updatedAt,
+          args.correlationId ?? null
+        );
+        events.push({
+          eventType: "treasury.proposal.submitted",
+          groupId: proposal.groupId,
+          userId: args.userId,
+          payload: {
+            proposalId: proposal.id,
+            groupId: proposal.groupId,
+            status: submitResult.status,
+            txHash: proposal.txHash,
+            stellarTxHash: submitResult.stellarTxHash,
+            signatureCount: submitResult.signatureCount,
+            threshold: submitResult.threshold,
+          },
+        });
+        return submitResult;
+        },
+        { timeout: 15_000 }
+      ),
+      (failure) => persistSubmissionFailure(args, failure)
     );
+
+    // Announce only after the transaction commits: a rolled-back mutation
+    // must never reach a subscriber's endpoint.
+    for (const event of events) {
+      announceTreasuryProposalEvent(event);
+    }
+    return result;
+  },
+
+  /**
+   * Reject a pending treasury proposal, recording the decision atomically with
+   * its audit row.
+   *
+   * Only an active proposal (`pending` / `awaiting_signatures`) can move to
+   * `rejected`; terminal states are refused by the shared state machine. The
+   * caller's group and admin role are enforced by the route, and the proposal's
+   * persisted `groupId` is checked here so a guessed id cannot cross groups.
+   */
+  async reject(args: {
+    proposalId: string;
+    groupId: string;
+    userId: string;
+    actorPublicKey?: string | null;
+    reason?: string | null;
+  }) {
+    return prisma.$transaction(async (tx) => {
+      const proposal = await tx.treasuryProposal.findUnique({
+        where: { id: args.proposalId },
+      });
+      if (!proposal || proposal.groupId !== args.groupId) {
+        throw Errors.notFound("Treasury proposal not found");
+      }
+      if (proposal.status === "expired") {
+        throw Errors.conflict(
+          "proposal_expired",
+          "Proposal has expired and can no longer be rejected"
+        );
+      }
+      assertValidProposalTransition(proposal.status, STATUS.rejected);
+
+      const reason = args.reason?.trim() ? args.reason.trim() : null;
+      const updated = await tx.treasuryProposal.update({
+        where: { id: proposal.id },
+        data: {
+          status: STATUS.rejected,
+          failureReason: reason,
+        },
+      });
+      const signatureCount = Array.isArray(proposal.signatures)
+        ? proposal.signatures.length
+        : 0;
+      await logActionTx(tx, {
+        actorId: args.userId,
+        actorPublicKey: args.actorPublicKey ?? null,
+        groupId: proposal.groupId,
+        action: AuditAction.TREASURY_PROPOSAL_REJECTED,
+        resourceType: "treasury_proposal",
+        resourceId: proposal.id,
+        outcome: "success",
+        metadata: {
+          txHash: proposal.txHash,
+          previousStatus: proposal.status,
+          newStatus: STATUS.rejected,
+          threshold: proposal.threshold,
+          signatureCount,
+          ...(reason ? { reason } : {}),
+        },
+      });
+      return updated;
+    });
   },
 
   /**
@@ -457,6 +772,9 @@ export const treasuryProposalsService = {
    * @param proposalId - The `TreasuryProposal` id whose signatures should be merged.
    * @param storedSignatures - Verified `(publicKey, signature)` pairs to attach to
    *   a fresh copy of the stored unsigned envelope.
+   * @param actorUserId - The authenticated user who submitted the final
+   *   signature. Recorded on the execution's audit rows; the signer's public key
+   *   alone would not identify the account that acted.
    * @returns The proposal state after submission: `status` (`confirmed` on success),
    *   `signatureCount`, `threshold`, and the resulting `stellarTxHash`.
    * @throws {AppError} `upstream` when Stellar rejects the merged transaction; the
@@ -465,7 +783,11 @@ export const treasuryProposalsService = {
   async mergeAndSubmit(
     tx: Prisma.TransactionClient,
     proposalId: string,
-    storedSignatures: StoredSignature[]
+    storedSignatures: StoredTreasurySignature[],
+    actorPublicKey: string | null,
+    actorUserId: string | null,
+    originalVersion?: Date,
+    correlationId?: string | null
   ): Promise<{
     status: string;
     signatureCount: number;
@@ -476,69 +798,96 @@ export const treasuryProposalsService = {
       where: { id: proposalId },
     });
     if (!proposal) throw Errors.notFound("Treasury proposal not found");
+    assertProposalActionable(proposal);
+    if (proposal.status === STATUS.confirmed || proposal.stellarTxHash) {
+      throw Errors.conflict(
+        "already_submitted",
+        "Proposal has already been submitted"
+      );
+    }
+    if (proposal.status === STATUS.failed) {
+      throw Errors.conflict(
+        "proposal_failed",
+        "Proposal is in a failed state and cannot be submitted"
+      );
+    }
+    if (proposal.status === STATUS.rejected) {
+      throw Errors.conflict(
+        "proposal_rejected",
+        "Proposal has been rejected and cannot be submitted"
+      );
+    }
+    assertProposalExecutionThreshold(
+      storedSignatures.length,
+      proposal.threshold
+    );
 
     // Re-build a fresh base envelope so we don't double-up signatures.
     const baseTx = new Transaction(proposal.xdr, config.networkPassphrase);
     for (const s of storedSignatures) {
       try {
-        baseTx.addSignature(s.publicKey, s.signature);
+        // Legacy rows may record only `{ publicKey, signedAt }` — without the
+        // base64 signature there is nothing to attach to the envelope.
+        if (s.signature) baseTx.addSignature(s.publicKey, s.signature);
       } catch {
         // signature may already exist on baseTx — fall back to a manual append
       }
     }
     const signedXdr = baseTx.toXDR();
 
-    try {
-      const hash = await stellar.submitSigned(signedXdr);
-      await tx.treasuryProposal.update({
-        where: { id: proposal.id },
-        data: {
-          status: STATUS.confirmed,
-          stellarTxHash: hash,
-        },
-      });
-      await auditTx(tx, {
-        groupId: proposal.groupId,
-        action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
-        entityType: "treasury_proposal",
-        entityId: proposal.id,
-        metadata: {
-          signatureCount: storedSignatures.length,
-          threshold: proposal.threshold,
-          stellarTxHash: hash,
-        },
-      });
-      return {
+    const hash = await submitTreasuryTransaction(
+      signedXdr, actorPublicKey, originalVersion ?? proposal.updatedAt
+    );
+    await tx.treasuryProposal.update({
+      where: { id: proposal.id },
+      data: {
         status: STATUS.confirmed,
+        stellarTxHash: hash,
+      },
+    });
+    await auditMultisigActionTx(tx, {
+      userId: actorUserId,
+      groupId: proposal.groupId,
+      actorPublicKey,
+      correlationId: correlationId ?? null,
+      action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
+      proposalId: proposal.id,
+      metadata: {
+        previousStatus: STATUS.submitted,
+        status: STATUS.confirmed,
+        sourceAccount: baseTx.source,
+        // The envelope hash every approval was verified against — the
+        // durable link between this row and the submitted transaction.
+        txHash: proposal.txHash,
         signatureCount: storedSignatures.length,
         threshold: proposal.threshold,
         stellarTxHash: hash,
-      };
-    } catch (e: any) {
-      const msg = e?.message ?? "submit failed";
-      await tx.treasuryProposal.update({
-        where: { id: proposal.id },
-        data: { status: STATUS.failed, failureReason: msg },
-      });
-      await auditTx(tx, {
-        groupId: proposal.groupId,
-        action: AuditAction.TREASURY_PROPOSAL_FAILED,
-        entityType: "treasury_proposal",
-        entityId: proposal.id,
-        outcome: "failure",
-        metadata: {
-          signatureCount: storedSignatures.length,
-          threshold: proposal.threshold,
-          reason: msg,
-        },
-      });
-      throw Errors.upstream(`Stellar rejected the multisig transaction: ${msg}`);
-    }
+      },
+    });
+    return {
+      status: STATUS.confirmed,
+      signatureCount: storedSignatures.length,
+      threshold: proposal.threshold,
+      stellarTxHash: hash,
+    };
   },
 
   /** Memo-helper exposed for reuse by routes. */
   STATUS,
 };
+
+/**
+ * Publish a committed proposal transition on the event bus, which the webhook
+ * dispatcher (src/services/webhook.ts) turns into queued deliveries. A failed
+ * announcement must never turn an already-committed mutation into an error.
+ */
+function announceTreasuryProposalEvent(event: MergepayEvent): void {
+  try {
+    emitEvent(event);
+  } catch {
+    // Swallow — webhook queueing is best-effort relative to the mutation.
+  }
+}
 
 /** Tiny alphanumeric rune used for default memo text when none provided. */
 function shortCodeRunes(): string {

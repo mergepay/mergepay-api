@@ -1,4 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import {
+  Account,
+  BASE_FEE,
+  Keypair,
+  Operation,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
 
 const h = vi.hoisted(() => {
   const prisma: any = {
@@ -7,12 +14,14 @@ const h = vi.hoisted(() => {
       findUnique: vi.fn(),
       findMany: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     withdrawal: {
       findUnique: vi.fn(async () => null),
       updateMany: vi.fn(async () => ({ count: 1 })),
     },
     auditLog: { create: vi.fn() },
+    statusHistory: { create: vi.fn(), findMany: vi.fn(async () => []) },
     $transaction: vi.fn(async (fn: any) => fn(prisma)),
     $disconnect: vi.fn(),
   };
@@ -65,6 +74,26 @@ function authHeader() {
   return { authorization: `Bearer ${token}` };
 }
 
+/**
+ * A canonical signed transaction envelope, as the completion route now accepts
+ * (it shares the strict signed-XDR contract with the other transaction
+ * surfaces). The previous `"AAAA..."` placeholder is not base64 XDR.
+ */
+function signedXdr(): string {
+  const signer = Keypair.random();
+  const transaction = new TransactionBuilder(new Account(signer.publicKey(), "0"), {
+    fee: BASE_FEE,
+    networkPassphrase: config.networkPassphrase,
+  })
+    .addOperation(
+      Operation.manageData({ name: "sep24-complete-test", value: "signed" })
+    )
+    .setTimeout(60)
+    .build();
+  transaction.sign(signer);
+  return transaction.toXDR();
+}
+
 let app: Awaited<ReturnType<typeof buildApp>>;
 
 beforeEach(async () => {
@@ -96,19 +125,24 @@ describe("POST /anchors/webhook — status transitions", () => {
     prisma.anchorSession.findUnique.mockResolvedValue(
       fakeSession({ status: "pending_anchor" })
     );
-    prisma.anchorSession.update.mockResolvedValue(fakeSession({ status: "completed" }));
+    prisma.anchorSession.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await post({ transaction: { id: "ext_1", status: "completed" } });
 
     expect(res.statusCode).toBe(200);
-    expect(prisma.anchorSession.update).toHaveBeenCalledWith({
-      where: { id: "session_1" },
+    expect(prisma.anchorSession.updateMany).toHaveBeenCalledWith({
+      where: { id: "session_1", status: "pending_anchor" },
       data: { status: "completed" },
     });
-    expect(prisma.auditLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "anchor.deposit.completed" }),
+    });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "sep24.webhook.applied" }),
+    });
   });
 
-  it("ignores a duplicate delivery of the same status without re-auditing", async () => {
+  it("ignores a duplicate delivery without recording a status transition", async () => {
     prisma.anchorSession.findMany.mockResolvedValue([{ id: "session_1" }]);
     prisma.anchorSession.findUnique.mockResolvedValue(
       fakeSession({ status: "completed" })
@@ -117,8 +151,13 @@ describe("POST /anchors/webhook — status transitions", () => {
     const res = await post({ transaction: { id: "ext_1", status: "completed" } });
 
     expect(res.statusCode).toBe(200);
-    expect(prisma.anchorSession.update).not.toHaveBeenCalled();
-    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    expect(prisma.anchorSession.updateMany).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "anchor.deposit.completed" }),
+    });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "sep24.webhook.applied" }),
+    });
   });
 
   it("ignores an out-of-order regression from a terminal state", async () => {
@@ -132,8 +171,13 @@ describe("POST /anchors/webhook — status transitions", () => {
     const res = await post({ transaction: { id: "ext_1", status: "pending_anchor" } });
 
     expect(res.statusCode).toBe(200);
-    expect(prisma.anchorSession.update).not.toHaveBeenCalled();
-    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    expect(prisma.anchorSession.updateMany).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "anchor.deposit.completed" }),
+    });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: "sep24.webhook.applied" }),
+    });
   });
 
   it("does nothing when no session matches the external transaction id", async () => {
@@ -142,7 +186,7 @@ describe("POST /anchors/webhook — status transitions", () => {
     const res = await post({ transaction: { id: "unknown_ext", status: "completed" } });
 
     expect(res.statusCode).toBe(200);
-    expect(prisma.anchorSession.update).not.toHaveBeenCalled();
+    expect(prisma.anchorSession.updateMany).not.toHaveBeenCalled();
   });
 
   it("also reconciles a Withdrawal row matched by anchorTxId", async () => {
@@ -166,10 +210,16 @@ describe("POST /anchors/webhook — status transitions", () => {
     });
     expect(prisma.auditLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
-        action: "withdrawal.status_changed",
+        action: "anchor.withdrawal.completed",
         entityType: "withdrawal",
         entityId: "wth_1",
-        metadata: { from: "processing", to: "completed", source: "webhook" },
+        metadata: expect.objectContaining({
+          from: "processing",
+          to: "completed",
+          source: "webhook",
+          // The anchor pushed this, not the withdrawal's owner.
+          actorType: "system",
+        }),
       }),
     });
   });
@@ -198,26 +248,33 @@ describe("POST /anchors/sessions/:id/complete — transition + audit", () => {
       id: "ext_new",
     });
 
-    prisma.anchorSession.findUnique.mockResolvedValue(fakeSession({ status: "incomplete" }));
-    prisma.anchorSession.update.mockResolvedValue(
-      fakeSession({
-        status: "pending_user_transfer_start",
-        interactiveUrl: "https://anchor.test/interactive/abc",
-        externalTransactionId: "ext_new",
-      })
-    );
+    // A stateful row: the conditional update only lands when its WHERE
+    // status matches, and the session read back afterwards reflects it.
+    let row: Record<string, any> = fakeSession({ status: "incomplete" });
+    prisma.anchorSession.findUnique.mockImplementation(async () => row);
+    prisma.anchorSession.updateMany.mockImplementation(async ({ where, data }: any) => {
+      if (where.status !== row.status) return { count: 0 };
+      row = { ...row, ...data };
+      return { count: 1 };
+    });
 
     const res = await app.inject({
       method: "POST",
       url: "/anchors/sessions/session_1/complete",
       headers: authHeader(),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      type: "interactive",
+      url: "https://anchor.test/interactive/abc",
+      id: "ext_new",
+    });
     expect(res.json().session.status).toBe("pending_user_transfer_start");
-    expect(prisma.anchorSession.update).toHaveBeenCalledWith({
-      where: { id: "session_1" },
+    expect(res.json().session.interactiveUrl).toBe("https://anchor.test/interactive/abc");
+    expect(prisma.anchorSession.updateMany).toHaveBeenCalledWith({
+      where: { id: "session_1", status: "incomplete" },
       data: {
         interactiveUrl: "https://anchor.test/interactive/abc",
         externalTransactionId: "ext_new",
@@ -228,11 +285,12 @@ describe("POST /anchors/sessions/:id/complete — transition + audit", () => {
     expect(prisma.auditLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         action: "anchor_session.status_changed",
-        metadata: {
+        metadata: expect.objectContaining({
           from: "incomplete",
           to: "pending_user_transfer_start",
           source: "user",
-        },
+          actorType: "user",
+        }),
       }),
     });
     // The anchor JWT must never appear in the audit trail.
@@ -249,11 +307,11 @@ describe("POST /anchors/sessions/:id/complete — transition + audit", () => {
       method: "POST",
       url: "/anchors/sessions/session_1/complete",
       headers: authHeader(),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(404);
-    expect(prisma.anchorSession.update).not.toHaveBeenCalled();
+    expect(prisma.anchorSession.updateMany).not.toHaveBeenCalled();
   });
 });
 

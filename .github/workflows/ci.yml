@@ -6,16 +6,300 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  build-test:
+  # The single security check, and the only check branch protection needs to
+  # require. Runs before anything that executes repository code (npm install,
+  # Prisma, tsc, vitest); if it fails, no other job runs. Layers: the heuristic
+  # scanner (hidden/obfuscated code, disguised files, auto-run hooks, AI-agent
+  # injection, invisible Unicode), ClamAV with heuristics, and npm registry
+  # signature verification with install scripts disabled. See AGENTS.md.
+  malware-scan:
+    name: malware-scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code under test
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # On pull requests the scanner comes from the base branch, so a PR cannot
+      # weaken the scanner that judges it.
+      - name: Checkout trusted scanner from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: .trusted-base
+          sparse-checkout: scripts/security
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+
+      - name: 1/4 Heuristic scan (nothing from the tree is executed)
+        run: |
+          if [ -f .trusted-base/scripts/security/scan-malware.mjs ]; then
+            mv .trusted-base "$RUNNER_TEMP/trusted"
+            scanner="$RUNNER_TEMP/trusted/scripts/security/scan-malware.mjs"
+          else
+            rm -rf .trusted-base
+            echo "::warning::Base branch has no scanner yet; using this commit's copy."
+            scanner=scripts/security/scan-malware.mjs
+          fi
+          node "$scanner" .
+
+      - name: 2/4 Flag changes to security-sensitive files
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- \
+            .github/ scripts/ AGENTS.md CLAUDE.md package.json package-lock.json \
+            .gitignore .eslintrc.cjs tsconfig.json vitest.config.ts vitest.integration.config.ts \
+            prisma/seed.ts .npmrc .yarnrc .yarnrc.yml .vscode/ .idea/ .devcontainer/ .husky/ || true)
+          if [ -n "$changed" ]; then
+            echo "::warning title=Security-sensitive files changed::A maintainer must review these by hand before merging:"
+            echo "$changed"
+          fi
+          binaries=$(git diff --numstat HEAD^1 HEAD | awk '$1 == "-" && $2 == "-" {print $3}')
+          if [ -n "$binaries" ]; then
+            echo "::warning title=Binary files changed::Confirm the purpose of each binary before merging:"
+            echo "$binaries"
+          fi
+          executables=$(git diff --summary HEAD^1 HEAD | grep -E 'create mode 100755|mode change .* => 100755' || true)
+          if [ -n "$executables" ]; then
+            echo "::warning title=Executable files added::$executables"
+          fi
+
+      - name: Install ClamAV
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clamav
+          sudo systemctl stop clamav-freshclam 2>/dev/null || true
+
+      - name: Cache ClamAV virus definitions
+        uses: actions/cache@v4
+        with:
+          path: /var/lib/clamav
+          key: clamav-db-${{ github.run_id }}
+          restore-keys: clamav-db-
+
+      - name: Update virus definitions
+        run: |
+          sudo freshclam --quiet || sudo freshclam --quiet
+          sudo chmod -R a+rX /var/lib/clamav
+
+      - name: 3/4 ClamAV scan with heuristics
+        run: |
+          set +e
+          clamscan --infected --recursive --exclude-dir="^\.git$" \
+            --heuristic-alerts=yes --heuristic-scan-precedence=yes --detect-pua=yes \
+            --alert-broken=yes --alert-encrypted=yes --alert-macros=yes --alert-exceeds-max=yes \
+            --scan-archive=yes --max-filesize=4000M --max-scansize=4000M \
+            -l clamscan-report.txt .
+          status=$?
+          set -e
+          if [ "$status" -eq 1 ]; then
+            echo "::error title=Malware detected::ClamAV flagged files (see the clamav-report artifact). Do not merge."
+            exit 1
+          elif [ "$status" -gt 1 ]; then
+            echo "::error title=Scan error::ClamAV did not complete (exit $status). Treat as failed."
+            exit 1
+          fi
+
+      - name: 4/4 Verify dependency registry signatures (no package scripts run)
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit signatures
+
+      - name: Upload ClamAV report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clamav-report
+          path: clamscan-report.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-test:
+    needs: malware-scan
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/mergepay_test"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20.x
           cache: npm
       - run: npm ci
       - run: npm run prisma:generate
+      # Fail fast on an invalid Prisma schema before building or testing
+      - name: Validate Prisma schema
+        run: npm run prisma:validate
       - run: npm run build
       - run: npm test
+
+  # Issue #646 — the integration suite runs against a real Postgres.
+  #
+  # It is a separate job rather than extra steps in `build-test` because it needs
+  # a database the unit suite must not have: `npm test` replaces `src/db` with a
+  # mock and must stay runnable with no service behind it. Keeping them apart also
+  # means a red unit gate does not hide whether the flows themselves still work.
+  #
+  # `build-test` excludes `tests/` from `tsc`, so nothing else in CI compiles this
+  # suite; the job therefore has no build step — Vitest transpiles it directly.
+  integration:
+    needs: malware-scan
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: mergepay_test
+        ports:
+          - 5432:5432
+        # The postgres image ships no HEALTHCHECK, so without this the runner
+        # starts the job the instant the container is created, while Postgres is
+        # still initialising, and the first connection is refused.
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/mergepay_test
+      DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/mergepay_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate
+      # Fail fast on an invalid Prisma schema before running integration tests
+      - name: Validate Prisma schema
+        run: npm run prisma:validate
+      - name: Deploy Prisma migrations
+        run: npx prisma migrate deploy
+      - name: Migration health check
+        run: npm run db:migration-health -- --retries 3
+      - name: Verify integration schema drift
+        run: npm run prisma:check-drift
+      - run: npm run test:integration
+
+  # Issue #671 — the migration history must be *deployable* and must *converge*
+  # on `prisma/schema.prisma`.
+  #
+  # Neither `build-test` (no database) nor `integration` catches this: the
+  # integration job provisions its schema with `prisma db push`, which builds the
+  # database directly from `schema.prisma` and never reads `prisma/migrations/`.
+  # So a migration that errors on a real `migrate deploy`, or a history whose
+  # end state drifts from the schema, passed CI untouched — which is exactly how
+  # the schema and the migrations came to disagree.
+  #
+  # This job is the only place `prisma migrate deploy` runs. It applies the whole
+  # history to a fresh Postgres, asserts the schema is up to date, then asserts a
+  # zero diff between the deployed database and `schema.prisma`. Because the
+  # database is fresh, the drift check is authoritative: any difference is the
+  # migrations not reproducing the schema, not a stale manual edit.
+  migration:
+    needs: malware-scan
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: mergepay_migration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/mergepay_migration
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate
+      # `prisma validate` fails on a schema `prisma migrate` could never apply —
+      # a missing relation, an invalid field type — before any database is touched.
+      - name: Validate schema
+        run: npm run prisma:validate
+      # Issue #1166: prove the migration health check fails a database that is
+      # behind. Nothing has been applied to the fresh `mergepay_migration`
+      # database yet, so every committed migration is pending. The check must
+      # exit non-zero with `pending_migrations`; if it passed here, it would
+      # also pass a production database that a deploy forgot to migrate.
+      # This is the job's first step to reach the database, so it retries a
+      # connection error like the other health steps (#1172); a
+      # `pending_migrations` result is never retried.
+      - name: Migration health check fails while migrations are unapplied
+        run: |
+          report="$RUNNER_TEMP/migration-health-before-deploy.json"
+          if npm run --silent db:migration-health -- --json --retries 3 > "$report"; then
+            cat "$report"
+            echo "::error::db:migration-health passed against a database with no migrations applied"
+            exit 1
+          fi
+          cat "$report"
+          if ! grep -q '"statusCode": "pending_migrations"' "$report"; then
+            echo "::error::db:migration-health failed, but did not report pending_migrations"
+            exit 1
+          fi
+      # Applies every migration in order to the empty `mergepay_migration`
+      # database. A non-zero exit here means the history cannot be deployed.
+      - name: Apply all migrations
+        run: npx prisma migrate deploy
+      # The same check, now required to pass: schema valid, every migration
+      # applied, and no drift between the database and `schema.prisma`.
+      # The `integration` job runs the same step.
+      - name: Migration health check
+        run: npm run db:migration-health -- --retries 3
+      # Exit code 0 (Empty) means the deployed database equals `schema.prisma`;
+      # exit 2 (Not empty) means the migrations drifted from the schema and must
+      # be reconciled before merge.
+      - name: Assert schema and migrations do not drift
+        run: npm run prisma:check-drift
+
+  # Branch protection on main requires a check called "Scan every file for malware", a name left over
+  # from an earlier version of this workflow. Without a job reporting it, GitHub
+  # waits forever and no PR can merge. It passes only if malware-scan passed; failed, skipped
+  # and cancelled all count as failure.
+  malware-scan-required:
+    name: Scan every file for malware
+    needs: [malware-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every result to be success
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::Upstream job finished as $r, not success."; exit 1; }
+          done

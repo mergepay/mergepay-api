@@ -119,6 +119,7 @@ describe("GET /groups/:id/expenses — filter validation", () => {
     const res = await list("");
 
     expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
     // No filters means no AND wrapper: the query is what it always was.
     expect(lastWhere().groupId).toBe(GROUP_ID);
     expect(lastWhere().AND).toBeUndefined();
@@ -128,7 +129,7 @@ describe("GET /groups/:id/expenses — filter validation", () => {
     const res = await list("?asset=DOGE");
 
     expect(res.statusCode).toBe(400);
-    expect(res.json().code).toBe("VALIDATION_ERROR");
+    expect(res.json().error.code).toBe("VALIDATION_ERROR");
     expect(prisma.expense.findMany).not.toHaveBeenCalled();
   });
 
@@ -136,14 +137,14 @@ describe("GET /groups/:id/expenses — filter validation", () => {
     const res = await list("?status=REFUNDED");
 
     expect(res.statusCode).toBe(400);
-    expect(res.json().code).toBe("VALIDATION_ERROR");
+    expect(res.json().error.code).toBe("VALIDATION_ERROR");
   });
 
   it("rejects a non-ISO date", async () => {
     const res = await list("?startDate=last-tuesday");
 
     expect(res.statusCode).toBe(400);
-    expect(res.json().code).toBe("VALIDATION_ERROR");
+    expect(res.json().error.code).toBe("VALIDATION_ERROR");
   });
 
   it("rejects a reversed date range rather than silently returning nothing", async () => {
@@ -153,7 +154,7 @@ describe("GET /groups/:id/expenses — filter validation", () => {
 
     expect(res.statusCode).toBe(400);
     // Matches the audit-log route's convention for the same mistake.
-    expect(res.json().code).toBe("INVALID_RANGE");
+    expect(res.json().error.code).toBe("INVALID_RANGE");
     expect(prisma.expense.findMany).not.toHaveBeenCalled();
   });
 
@@ -161,7 +162,7 @@ describe("GET /groups/:id/expenses — filter validation", () => {
     const res = await list("?limit=9999");
 
     expect(res.statusCode).toBe(400);
-    expect(res.json().code).toBe("VALIDATION_ERROR");
+    expect(res.json().error.code).toBe("VALIDATION_ERROR");
   });
 });
 
@@ -288,7 +289,7 @@ describe("GET /groups/:id/expenses — pagination with filters", () => {
     const res = await list("?asset=USDC&cursor=not-a-cursor");
 
     expect(res.statusCode).toBe(400);
-    expect(res.json().code).toBe("INVALID_CURSOR");
+    expect(res.json().error.code).toBe("INVALID_CURSOR");
     expect(prisma.expense.findMany).not.toHaveBeenCalled();
   });
 
@@ -413,5 +414,61 @@ describe("expense filter helpers", () => {
     const parsed = expenseListQuerySchema.parse({});
     expect(parsed.limit).toBe(50);
     expect(parsed.order).toBe("desc");
+  });
+});
+
+describe("GET /groups/:id/expenses — status filter contract (#1048)", () => {
+  it("accepts a lower-case status and normalizes it", () => {
+    expect(expenseListQuerySchema.parse({ status: "pending" }).status).toBe("PENDING");
+    expect(expenseListQuerySchema.parse({ status: "Settled" }).status).toBe("SETTLED");
+  });
+
+  it("rejects an unrecognized status rather than returning an empty page", async () => {
+    const res = await list("?status=disputed");
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe("VALIDATION_ERROR");
+    expect(prisma.expense.findMany).not.toHaveBeenCalled();
+  });
+
+  it("narrows the query with the normalized status", async () => {
+    const res = await list("?status=settled");
+
+    expect(res.statusCode).toBe(200);
+    expect(conditions(lastWhere())).toContainEqual(
+      expect.objectContaining({
+        shares: expect.objectContaining({
+          some: {},
+          every: { status: "settled" },
+        }),
+      })
+    );
+  });
+
+  it("mirrors nextCursor at the top level of the response envelope", async () => {
+    const rows = Array.from({ length: 3 }, (_, i) =>
+      fakeExpense({
+        id: `exp_${i}`,
+        createdAt: new Date(Date.UTC(2026, 1, 1, 0, 0, i)),
+      })
+    );
+    prisma.expense.findMany.mockResolvedValue(rows);
+
+    const body = (await list("?limit=2")).json();
+
+    expect(body.expenses).toHaveLength(2);
+    expect(body.nextCursor).toBeTruthy();
+    expect(body.nextCursor).toBe(body.meta.nextCursor);
+  });
+
+  it("returns a null nextCursor on the last page", async () => {
+    prisma.expense.findMany.mockResolvedValue([
+      fakeExpense({ id: "exp_last" }),
+    ]);
+
+    const body = (await list("?limit=10")).json();
+
+    expect(body.nextCursor).toBeNull();
+    expect(body.meta.nextCursor).toBeNull();
   });
 });

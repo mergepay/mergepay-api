@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll } from "vitest";
+import { describe, test, expect, beforeAll, beforeEach } from "vitest";
 import { Keypair } from "@stellar/stellar-sdk";
 import fetch from "node-fetch";
 import {
@@ -7,21 +7,35 @@ import {
   createGroup,
   createExpense,
   API_BASE_URL,
+  isLiveServerAvailable,
 } from "./helpers";
 
 const TEST_TIMEOUT = 30000;
+// Like full-flow.test.ts this needs a running API server and Stellar testnet.
+// CI runs the Postgres-backed suites; opt in locally with RUN_LIVE_INTEGRATION.
+const RUN_LIVE_INTEGRATION = process.env.RUN_LIVE_INTEGRATION === "true";
 
-describe("Pagination Integration Flow", () => {
+describe.skipIf(!RUN_LIVE_INTEGRATION)("Pagination Integration Flow", () => {
   let adminToken: string;
   let adminKeypair: Keypair;
   let groupId: string;
+  let serverAvailable = false;
 
   beforeAll(async () => {
+    serverAvailable = await isLiveServerAvailable();
+    if (!serverAvailable) return;
+
     adminKeypair = await createTestAccount();
     adminToken = await authenticateUser(adminKeypair);
     const group = await createGroup(adminToken, "Pagination Test Group");
     groupId = group.id;
   }, TEST_TIMEOUT * 2);
+
+  beforeEach((ctx) => {
+    if (!serverAvailable) {
+      ctx.skip();
+    }
+  });
 
   test(
     "generates a large dataset and verifies predictable cursor pagination ordering",

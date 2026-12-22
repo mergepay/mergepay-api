@@ -64,8 +64,16 @@ vi.mock("../src/services/anchor", () => ({
   mapAnchorStatus: vi.fn((s: string) => s),
 }));
 
+import {
+  Account,
+  BASE_FEE,
+  Keypair,
+  Operation,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
 import { buildApp } from "../src/app";
 import { signToken } from "../src/plugins/auth";
+import { config } from "../src/config";
 
 const prisma = h.prisma;
 
@@ -83,11 +91,44 @@ function authHeader(user = fakeUser()) {
   return { authorization: `Bearer ${token}` };
 }
 
+/**
+ * A signed transaction envelope of the kind `POST /withdraw/:id/confirm`
+ * accepts: an account's own transaction, signed by its key.
+ *
+ * Built rather than written out as a literal, because the route validates the
+ * payload as canonical base64 XDR that the SDK can decode (#663) — the
+ * `"AAAA..."` placeholder this suite used to send never was one, and no longer
+ * passes.
+ */
+function signedXdr(): string {
+  const signer = Keypair.random();
+  const transaction = new TransactionBuilder(new Account(signer.publicKey(), "0"), {
+    fee: BASE_FEE,
+    networkPassphrase: config.networkPassphrase,
+  })
+    .addOperation(Operation.manageData({ name: "withdraw-test", value: "signed" }))
+    .setTimeout(60)
+    .build();
+  transaction.sign(signer);
+  return transaction.toXDR();
+}
+
+/** The fields a 400 VALIDATION_ERROR named, from the shared error envelope. */
+function failedFields(body: any): string[] {
+  return (body.error?.details ?? []).map((detail: any) => detail.field);
+}
+
 let app: Awaited<ReturnType<typeof buildApp>>;
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  if (!app) app = await buildApp();
+  // This suite is about the withdrawal contract, not throttling, so it boots
+  // without the limiter as CONTRIBUTING directs (#658). The `anchorInit` and
+  // `settlementConfirm` tiers key on the caller's identity, so one app reused
+  // across this file would spend them and answer a later, unrelated assertion
+  // with a 429. The 429 contract itself stays under test in
+  // tests/rate-limit-sensitive-routes.test.ts, which keeps the default.
+  if (!app) app = await buildApp({ rateLimit: "off" });
   // Default: anchor TOML works.
   const { stellar } = await import("../src/services/stellar");
   const { anchorService } = await import("../src/services/anchor");
@@ -132,7 +173,7 @@ describe("POST /withdraw", () => {
       payload: { amount: "0", assetCode: "XLM" },
     });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toBe("INVALID_AMOUNT");
+    expect(res.json().error.code).toBe("INVALID_AMOUNT");
   });
 
   it("returns 400 for an unsupported asset", async () => {
@@ -143,7 +184,7 @@ describe("POST /withdraw", () => {
       payload: { amount: "1", assetCode: "BTC" },
     });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toBe("UNSUPPORTED_ASSET");
+    expect(res.json().error.code).toBe("UNSUPPORTED_ASSET");
   });
 
   it("returns 400 for insufficient balance", async () => {
@@ -164,7 +205,7 @@ describe("POST /withdraw", () => {
       payload: { amount: "10", assetCode: "XLM" },
     });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toBe("INSUFFICIENT_BALANCE");
+    expect(res.json().error.code).toBe("INSUFFICIENT_BALANCE");
   });
 
   it("creates a Withdrawal and returns the interactive_url/transaction_id/status shape", async () => {
@@ -221,7 +262,7 @@ describe("POST /withdraw", () => {
       payload: { amount: "1", assetCode: "USDC" },
     });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toBe("NO_TRUSTLINE");
+    expect(res.json().error.code).toBe("NO_TRUSTLINE");
   });
 
   it("returns 400 for an unfunded account", async () => {
@@ -240,7 +281,7 @@ describe("POST /withdraw", () => {
       payload: { amount: "1", assetCode: "XLM" },
     });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toBe("ACCOUNT_UNFUNDED");
+    expect(res.json().error.code).toBe("ACCOUNT_UNFUNDED");
   });
 });
 
@@ -281,7 +322,7 @@ describe("POST /withdraw/:id/confirm", () => {
       method: "POST",
       url: "/withdraw/wth_1/confirm",
       headers: authHeader(user),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(200);
@@ -290,14 +331,21 @@ describe("POST /withdraw/:id/confirm", () => {
     expect(body.transaction_id).toBe("ANCH-TX-1");
     expect(prisma.withdrawal.updateMany).toHaveBeenCalledWith({
       where: { id: "wth_1", status: "pending" },
-      data: { anchorTxId: "ANCH-TX-1", status: "processing" },
+      data: { anchorTxId: "ANCH-TX-1", anchorToken: "anchor-jwt", status: "processing" },
     });
     expect(prisma.auditLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         action: "withdrawal.status_changed",
         entityType: "withdrawal",
         entityId: "wth_1",
-        metadata: { from: "pending", to: "processing", source: "user" },
+        metadata: expect.objectContaining({
+          from: "pending",
+          to: "processing",
+          source: "user",
+          actorType: "user",
+          amount: "5",
+          assetCode: "XLM",
+        }),
       }),
     });
   });
@@ -316,7 +364,7 @@ describe("POST /withdraw/:id/confirm", () => {
       method: "POST",
       url: "/withdraw/wth_1/confirm",
       headers: authHeader(user),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(502);
@@ -337,7 +385,7 @@ describe("POST /withdraw/:id/confirm", () => {
       method: "POST",
       url: "/withdraw/wth_1/confirm",
       headers: authHeader(user),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(200);
@@ -353,7 +401,7 @@ describe("POST /withdraw/:id/confirm", () => {
       method: "POST",
       url: "/withdraw/missing/confirm",
       headers: authHeader(),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(404);
@@ -368,7 +416,7 @@ describe("POST /withdraw/:id/confirm", () => {
       method: "POST",
       url: "/withdraw/wth_1/confirm",
       headers: authHeader(fakeUser({ id: "user_1" })),
-      payload: { signedXdr: "AAAA..." },
+      payload: { signedXdr: signedXdr() },
     });
 
     expect(res.statusCode).toBe(404);
@@ -438,6 +486,155 @@ describe("GET /withdraw/:id", () => {
       headers: authHeader(user),
     });
     expect(res.statusCode).toBe(403);
-    expect(res.json().error).toBe("FORBIDDEN");
+    expect(res.json().error.code).toBe("FORBIDDEN");
+  });
+});
+
+describe("POST /withdraw — Zod request schema rejections (#663)", () => {
+  // Each payload is answered by the shared SEP-24 shape schema, so the check
+  // that matters here is *where* the request stops: a malformed withdrawal
+  // must never reach the balance lookup, the anchor's TOML, the database, or
+  // the audit log.
+  const cases: Array<[string, unknown, string[]]> = [
+    ["an empty body", {}, ["amount", "assetCode"]],
+    ["a missing amount", { assetCode: "XLM" }, ["amount"]],
+    ["a missing asset code", { amount: "10" }, ["assetCode"]],
+    ["a non-numeric amount", { amount: "ten", assetCode: "XLM" }, ["amount"]],
+    [
+      "an amount with eight decimal places",
+      { amount: "10.00000000", assetCode: "XLM" },
+      ["amount"],
+    ],
+    ["a negative amount", { amount: "-5", assetCode: "XLM" }, ["amount"]],
+    ["an amount sent as a JSON number", { amount: 10, assetCode: "XLM" }, ["amount"]],
+    ["an asset code with punctuation", { amount: "1", assetCode: "US_DC" }, ["assetCode"]],
+    [
+      "an asset code longer than twelve characters",
+      { amount: "1", assetCode: "ABCDEFGHIJKLMNOP" },
+      ["assetCode"],
+    ],
+    [
+      "a memo without the Mergepay prefix",
+      { amount: "1", assetCode: "XLM", memo: "hello" },
+      ["memo"],
+    ],
+    [
+      "an unknown field, rather than silently dropping it",
+      { amount: "1", assetCode: "XLM", asset_code: "XLM" },
+      ["asset_code"],
+    ],
+  ];
+
+  it.each(cases)("rejects %s with a 400 that names the field", async (label, payload, fields) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/withdraw",
+      headers: authHeader(),
+      payload,
+    });
+
+    expect(res.statusCode, label).toBe(400);
+    const body = res.json();
+    expect(body.error.code, label).toBe("VALIDATION_ERROR");
+    expect(failedFields(body), label).toEqual(expect.arrayContaining(fields));
+
+    const { stellar } = await import("../src/services/stellar");
+    const { anchorService } = await import("../src/services/anchor");
+    expect(stellar.loadAccount, `${label}: reached Stellar`).not.toHaveBeenCalled();
+    expect(anchorService.getToml, `${label}: reached the anchor`).not.toHaveBeenCalled();
+    expect(prisma.withdrawal.create, `${label}: wrote a withdrawal`).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create, `${label}: wrote an audit row`).not.toHaveBeenCalled();
+  });
+
+  it("keeps the handler's own error codes for values that are well-shaped", async () => {
+    // "0" passes the shape rule and is rejected for being non-positive; the
+    // schema must not swallow INVALID_AMOUNT behind a VALIDATION_ERROR.
+    const res = await app.inject({
+      method: "POST",
+      url: "/withdraw",
+      headers: authHeader(),
+      payload: { amount: "0", assetCode: "XLM" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe("INVALID_AMOUNT");
+  });
+});
+
+describe("POST /withdraw/:id/confirm — the signed XDR is validated up front (#663)", () => {
+  const invalid: Array<[string, unknown]> = [
+    ["a missing signedXdr", {}],
+    ["an empty signedXdr", { signedXdr: "" }],
+    ["a payload that is not base64", { signedXdr: "not-xdr!!" }],
+    ["a placeholder that never was an envelope", { signedXdr: "AAAA..." }],
+    [
+      "canonical base64 that is not a Stellar transaction",
+      { signedXdr: Buffer.from("mergepay").toString("base64") },
+    ],
+  ];
+
+  it.each(invalid)("rejects %s with a 400 before the anchor is contacted", async (label, payload) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/withdraw/wth_1/confirm",
+      headers: authHeader(),
+      payload,
+    });
+
+    expect(res.statusCode, label).toBe(400);
+    const body = res.json();
+    expect(body.error.code, label).toBe("VALIDATION_ERROR");
+    expect(failedFields(body), label).toContain("signedXdr");
+
+    const { anchorService } = await import("../src/services/anchor");
+    expect(anchorService.getToken, `${label}: reached the anchor`).not.toHaveBeenCalled();
+    expect(
+      anchorService.startInteractive,
+      `${label}: started an interactive flow`
+    ).not.toHaveBeenCalled();
+    expect(prisma.withdrawal.findUnique, `${label}: read the withdrawal`).not.toHaveBeenCalled();
+  });
+
+  it("accepts a signed envelope the SDK can decode", async () => {
+    const { anchorService } = await import("../src/services/anchor");
+    vi.mocked(anchorService.getToken).mockResolvedValueOnce("anchor-jwt");
+    vi.mocked(anchorService.startInteractive).mockResolvedValueOnce({
+      url: "https://testanchor.stellar.org/sep24/interactive/abc",
+      id: "ANCH-TX-9",
+    });
+    const pending = {
+      id: "wth_1",
+      userId: "user_1",
+      amount: "5",
+      assetCode: "XLM",
+      assetIssuer: null,
+      memo: null,
+      anchorTxId: null,
+      interactiveUrl: "https://testanchor.stellar.org/sep24/withdraw",
+      status: "pending",
+      failureReason: null,
+      createdAt: new Date("2026-04-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-04-01T00:00:00.000Z"),
+    };
+    // Three reads: the route's ownership lookup, the transition's guarded
+    // re-read, and the row the transition returns.
+    prisma.withdrawal.findUnique
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce({
+        ...pending,
+        status: "processing",
+        anchorTxId: "ANCH-TX-9",
+      });
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/withdraw/wth_1/confirm",
+      headers: authHeader(),
+      payload: { signedXdr: signedXdr() },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().transaction_id).toBe("ANCH-TX-9");
+    expect(anchorService.getToken).toHaveBeenCalledOnce();
   });
 });

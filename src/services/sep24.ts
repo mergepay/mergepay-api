@@ -37,12 +37,30 @@
  * matters because anchors retry aggressively and give no ordering guarantee.
  */
 import crypto from "node:crypto";
-import { z } from "zod";
+import type { AnchorSession } from "@prisma/client";
 import { config } from "../config";
 import { prisma } from "../db";
-import { audit } from "./audit";
-import { mapAnchorStatus } from "./anchor";
+import {
+  sep24CallbackSchema,
+  validateSep24DepositRequest,
+  validateSep24WithdrawalRequest,
+  type Sep24Callback,
+} from "../schemas/sep24";
+import { audit, logActionTx } from "./audit";
+import { AuditAction } from "./audit-actions";
+import { anchorService, mapAnchorStatus } from "./anchor";
 import { applyAnchorSessionTransition } from "./anchor-status";
+import { validateAsset } from "./assets";
+import {
+  accountPublicKeys,
+  anchorTransactionAuditMetadata,
+  sep24CallbackAuditMetadata,
+  sep24LifecycleAction,
+  sep24StartAction,
+} from "./sep24-audit";
+import { sanitizeStatusReason } from "./sep24-status";
+import { parseSep24TransactionResponse } from "./anchor-schemas";
+import { isTerminalSep24Status } from "./sep24-types";
 
 /** Header carrying the anchor's HMAC-SHA256 signature over the raw body. */
 export const SEP24_SIGNATURE_HEADER = "x-sep24-signature";
@@ -57,60 +75,11 @@ export const SEP24_TIMESTAMP_HEADER = "x-sep24-timestamp";
 /** Signature encodings anchors are known to emit. */
 const SIGNATURE_PREFIX = "sha256=";
 
-/**
- * The SEP-24 transaction object, in both shapes anchors send it: wrapped in a
- * `transaction` envelope (the SEP-24 `GET /transaction` response shape, which
- * most anchors reuse for callbacks) or flattened at the top level.
- *
- * `passthrough` is deliberate — anchors add fields freely and an unrecognized
- * one must never reject an otherwise valid callback. Only what Mergepay reads
- * is validated.
- */
-const transactionFields = z.object({
-  id: z.string().min(1).max(255),
-  status: z.string().min(1).max(64),
-  kind: z.string().max(64).optional(),
-  amount_in: z.string().max(64).nullish(),
-  amount_out: z.string().max(64).nullish(),
-  amount_fee: z.string().max(64).nullish(),
-  stellar_transaction_id: z.string().max(128).nullish(),
-  external_transaction_id: z.string().max(255).nullish(),
-  message: z.string().max(1024).nullish(),
-});
-
-export const sep24CallbackSchema = z
-  .object({
-    transaction: transactionFields.passthrough().optional(),
-    id: z.string().min(1).max(255).optional(),
-    status: z.string().min(1).max(64).optional(),
-  })
-  .passthrough()
-  .transform((body, ctx) => {
-    const transaction = body.transaction;
-    const id = transaction?.id ?? body.id;
-    const status = transaction?.status ?? body.status;
-
-    if (!id || !status) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message:
-          "SEP-24 callback must carry a transaction id and status, either at the top level or under `transaction`",
-      });
-      return z.NEVER;
-    }
-
-    return {
-      externalTransactionId: id,
-      rawStatus: status,
-      message: transaction?.message ?? null,
-      stellarTransactionId: transaction?.stellar_transaction_id ?? null,
-      amountIn: transaction?.amount_in ?? null,
-      amountOut: transaction?.amount_out ?? null,
-      amountFee: transaction?.amount_fee ?? null,
-    };
-  });
-
-export type Sep24Callback = z.infer<typeof sep24CallbackSchema>;
+// The callback payload contract lives in src/schemas/sep24.ts — the single
+// source of truth shared by every SEP-24 callback surface. It is re-exported
+// here so HMAC-authenticated callers keep one obvious import home.
+export { sep24CallbackSchema };
+export type { Sep24Callback };
 
 /** Why a callback was rejected. Never returned to the caller — logs only. */
 export type Sep24RejectionReason =
@@ -303,19 +272,23 @@ export async function applySep24Callback(
 
   const sessions = await prisma.anchorSession.findMany({
     where: { externalTransactionId: callback.externalTransactionId },
-    select: { id: true, status: true },
+    select: { id: true, status: true, kind: true, userId: true },
   });
 
   if (sessions.length === 0) {
     await audit({
-      action: "sep24.webhook.unmatched",
+      correlationId: `job_sep24_webhook_${callback.externalTransactionId}`,
+      action: AuditAction.SEP24_WEBHOOK_UNMATCHED,
       entityType: "anchor_session",
       entityId: callback.externalTransactionId,
       outcome: "failure",
-      metadata: { rawStatus: callback.rawStatus, status },
+      metadata: sep24CallbackAuditMetadata(callback),
     });
     return { matched: 0, updated: 0, status };
   }
+
+  const publicKeys = await accountPublicKeys(sessions.map((session) => session.userId));
+  const callbackMetadata = sep24CallbackAuditMetadata(callback);
 
   let updated = 0;
   for (const session of sessions) {
@@ -323,7 +296,12 @@ export async function applySep24Callback(
       sessionId: session.id,
       nextStatus: status,
       source: "webhook",
+      rawStatus: callback.rawStatus,
       extraData: buildExtraData(callback),
+      reason: sanitizeStatusReason(callback.message),
+      auditAction: sep24LifecycleAction(session.kind, status),
+      auditMetadata: callbackMetadata,
+      actorPublicKey: publicKeys.get(session.userId),
     });
     if (result.changed) updated += 1;
   }
@@ -333,11 +311,12 @@ export async function applySep24Callback(
   // all, which is the record an operator needs when a status did not move
   // because the transition was disallowed rather than because nothing arrived.
   await audit({
-    action: "sep24.webhook.applied",
+    correlationId: `job_sep24_webhook_${callback.externalTransactionId}`,
+    action: AuditAction.SEP24_WEBHOOK_APPLIED,
     entityType: "anchor_session",
     entityId: callback.externalTransactionId,
     metadata: {
-      rawStatus: callback.rawStatus,
+      ...callbackMetadata,
       status,
       matched: sessions.length,
       updated,
@@ -353,6 +332,293 @@ export async function applySep24Callback(
  */
 function buildExtraData(callback: Sep24Callback) {
   const extra: Record<string, unknown> = {};
-  if (callback.message) extra.failureReason = callback.message.slice(0, 500);
+  // Sanitized on the way in, not only on the way out: this column is returned
+  // to clients as `failureReason` on the session payload, and an anchor's
+  // message is untrusted text.
+  const reason = sanitizeStatusReason(callback.message);
+  if (reason) extra.failureReason = reason;
   return Object.keys(extra).length > 0 ? extra : undefined;
+}
+
+
+/** Options for tracking and synchronizing an external SEP-24 transaction status (#877). */
+export interface TrackSep24StatusOptions {
+  sessionId?: string;
+  externalTransactionId: string;
+  anchorResponse?: unknown;
+  rawStatus?: string;
+  message?: string | null;
+  source?: "user" | "webhook" | "poll";
+}
+
+/** Result of tracking an external SEP-24 transaction status (#877). */
+export interface TrackSep24StatusResult {
+  success: boolean;
+  sessionId?: string;
+  externalTransactionId: string;
+  status: string;
+  previousStatus?: string;
+  changed: boolean;
+  terminal: boolean;
+  error?: string;
+}
+
+/**
+ * Enhanced SEP-24 deposit and withdrawal status tracking service (#877).
+ *
+ * Validates anchor response payloads with Zod, normalizes transaction states,
+ * and coordinates database transitions through applyAnchorSessionTransition
+ * with resilient error recovery to ensure background workers and routes never crash.
+ */
+export async function trackSep24TransactionStatus(
+  options: TrackSep24StatusOptions
+): Promise<TrackSep24StatusResult> {
+  const { externalTransactionId, source = "poll" } = options;
+
+  try {
+    let effectiveRawStatus = options.rawStatus;
+    let effectiveMessage = options.message;
+    let auditMetadata: Record<string, unknown> | undefined;
+    let anchorKind: string | undefined;
+
+    // If an external anchor response payload is supplied, validate it using Zod schema
+    if (options.anchorResponse !== undefined) {
+      const parsed = parseSep24TransactionResponse(options.anchorResponse);
+      if (!parsed.success) {
+        return {
+          success: false,
+          externalTransactionId,
+          status: "unknown",
+          changed: false,
+          terminal: false,
+          error: `Invalid anchor response payload: ${parsed.fields.join(", ")}`,
+        };
+      }
+      effectiveRawStatus = parsed.transaction.status;
+      anchorKind = parsed.transaction.kind;
+      auditMetadata = anchorTransactionAuditMetadata(parsed.transaction);
+      if (parsed.transaction.message) {
+        effectiveMessage = parsed.transaction.message;
+      }
+    }
+
+    if (!effectiveRawStatus) {
+      return {
+        success: false,
+        externalTransactionId,
+        status: "unknown",
+        changed: false,
+        terminal: false,
+        error: "Missing transaction status in anchor update",
+      };
+    }
+
+    const normalizedStatus = toSessionStatus(effectiveRawStatus);
+    const terminal = isTerminalSep24Status(normalizedStatus);
+
+    // Locate the corresponding AnchorSession by sessionId or externalTransactionId
+    const session = options.sessionId
+      ? await prisma.anchorSession.findUnique({
+          where: { id: options.sessionId },
+          select: { id: true, status: true, externalTransactionId: true, userId: true },
+        })
+      : await prisma.anchorSession.findFirst({
+          where: { externalTransactionId },
+          select: { id: true, status: true, externalTransactionId: true, userId: true },
+        });
+
+    if (!session) {
+      return {
+        success: true,
+        externalTransactionId,
+        status: normalizedStatus,
+        changed: false,
+        terminal,
+        error: "No matching anchor session found in database",
+      };
+    }
+
+    const previousStatus = session.status;
+    const publicKeys = await accountPublicKeys([session.userId]);
+    const transitionResult = await applyAnchorSessionTransition({
+      sessionId: session.id,
+      nextStatus: normalizedStatus,
+      source,
+      rawStatus: effectiveRawStatus,
+      reason: sanitizeStatusReason(effectiveMessage),
+      extraData: effectiveMessage ? { failureReason: sanitizeStatusReason(effectiveMessage) } : undefined,
+      auditAction: sep24LifecycleAction(anchorKind, normalizedStatus),
+      auditMetadata,
+      actorPublicKey: publicKeys.get(session.userId),
+    });
+
+    return {
+      success: true,
+      sessionId: session.id,
+      externalTransactionId,
+      status: normalizedStatus,
+      previousStatus,
+      changed: transitionResult.changed,
+      terminal,
+    };
+  } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return {
+      success: false,
+      sessionId: options.sessionId,
+      externalTransactionId,
+      status: "error",
+      changed: false,
+      terminal: true,
+      error: `Unexpected error tracking SEP-24 status: ${errorMsg}`,
+    };
+  }
+}
+
+// ─── Interactive deposit / withdrawal initialization ───────────────────────
+
+/** The two SEP-24 interactive flows this service starts. */
+export type Sep24InteractiveKind = "deposit" | "withdrawal";
+
+/** The authenticated caller starting a flow. Public key material only. */
+export interface Sep24FlowActor {
+  id: string;
+  stellarPublicKey: string;
+}
+
+export interface StartSep24InteractiveParams {
+  kind: Sep24InteractiveKind;
+  /** The raw, unvalidated request body. Validated here with the shared schemas. */
+  body: unknown;
+  actor: Sep24FlowActor;
+  /** Per-request correlation id recorded on the start audit row. */
+  correlationId?: string | null;
+}
+
+export interface Sep24InteractiveStartResult {
+  /** The created anchor session (not serialized — that is the route's job). */
+  session: AnchorSession;
+  /** The SEP-10 challenge the client signs to obtain an anchor token. */
+  challenge: { transaction: string; networkPassphrase: string };
+}
+
+/**
+ * Start a SEP-24 interactive deposit or withdrawal.
+ *
+ * This is the whole initiation flow, lifted out of the Fastify handlers so it
+ * can be unit tested without an HTTP server:
+ *
+ *  1. Validate the payload with the shared SEP-24 request schema for the kind
+ *     (a withdrawal must name its amount; both reject unknown fields).
+ *  2. Validate the asset against the supported-asset registry *before* any
+ *     anchor I/O, so an unsupported code never reaches the anchor.
+ *  3. Fetch the anchor's stellar.toml and request a SEP-10 challenge for the
+ *     caller's account.
+ *  4. Create the `incomplete` anchor session and its start audit row in one
+ *     transaction — a session without its audit record never commits.
+ *
+ * Anchors are only contacted after the payload and asset are known good; a
+ * validation failure therefore costs no upstream call.
+ */
+export async function startSep24InteractiveFlow(
+  params: StartSep24InteractiveParams
+): Promise<Sep24InteractiveStartResult> {
+  const { kind, actor, correlationId = null } = params;
+
+  const body =
+    kind === "deposit"
+      ? validateSep24DepositRequest(params.body)
+      : validateSep24WithdrawalRequest(params.body);
+
+  validateAsset(body.assetCode, body.assetIssuer);
+
+  const toml = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
+  const challenge = await anchorService.getChallenge(
+    toml.webAuthEndpoint,
+    actor.stellarPublicKey
+  );
+
+  const session = await prisma.$transaction(async (tx) => {
+    const created = await tx.anchorSession.create({
+      data: {
+        userId: actor.id,
+        anchorName: body.anchorName ?? config.ANCHOR_NAME,
+        kind,
+        assetCode: body.assetCode,
+        status: "incomplete",
+      },
+    });
+    await logActionTx(tx, {
+      actorId: actor.id,
+      correlationId,
+      action: sep24StartAction(kind),
+      resourceType: "anchor_session",
+      resourceId: created.id,
+      actorPublicKey: actor.stellarPublicKey,
+      metadata: {
+        kind,
+        assetCode: body.assetCode,
+        ...("amount" in body && body.amount ? { amount: body.amount } : {}),
+      },
+    });
+    return created;
+  });
+
+  return { session, challenge };
+}
+
+/** Start a SEP-24 interactive deposit with strict asset and parameter validation. */
+export async function initiateSep24Deposit(
+  params: Omit<StartSep24InteractiveParams, "kind">
+): Promise<Sep24InteractiveStartResult> {
+  return startSep24InteractiveFlow({ ...params, kind: "deposit" });
+}
+
+/** Start a SEP-24 interactive withdrawal with strict asset and parameter validation. */
+export async function initiateSep24Withdrawal(
+  params: Omit<StartSep24InteractiveParams, "kind">
+): Promise<Sep24InteractiveStartResult> {
+  return startSep24InteractiveFlow({ ...params, kind: "withdrawal" });
+}
+
+// ─── Interactive session completion (deposit / withdrawal) ─────────────────
+
+/** The inputs needed to exchange a signed SEP-10 envelope for an interactive URL. */
+export interface CompleteSep24InteractiveParams {
+  /** Signed SEP-10 challenge XDR obtained from the wallet. */
+  signedXdr: string;
+  kind: Sep24InteractiveKind;
+  assetCode: string;
+  /** Stellar public key of the authenticated account. */
+  account: string;
+}
+
+export interface Sep24InteractiveCompletion {
+  /** Anchor JWT obtained by exchanging the signed SEP-10 challenge. */
+  token: string;
+  /** Interactive URL and anchor transaction id returned by the anchor. */
+  interactive: { url: string; id: string };
+}
+
+/**
+ * Exchange a signed SEP-10 challenge for an anchor token and start the
+ * interactive deposit or withdrawal session (#1065).
+ *
+ * Shared by the withdrawal confirmation route and the anchor session
+ * completion route so both flows fetch stellar.toml, exchange the challenge,
+ * and call the anchor's interactive endpoint through one implementation.
+ */
+export async function completeSep24Interactive(
+  params: CompleteSep24InteractiveParams
+): Promise<Sep24InteractiveCompletion> {
+  const toml = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
+  const token = await anchorService.getToken(toml.webAuthEndpoint, params.signedXdr);
+  const interactive = await anchorService.startInteractive({
+    transferServer: toml.transferServerSep24,
+    token,
+    kind: params.kind,
+    assetCode: params.assetCode,
+    account: params.account,
+  });
+  return { token, interactive };
 }

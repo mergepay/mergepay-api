@@ -1,0 +1,13 @@
+# Security-sensitive paths: changes here need the owner's review.
+/.github/                       @Cjay-Cyber-2
+/scripts/security/              @Cjay-Cyber-2
+/AGENTS.md                      @Cjay-Cyber-2
+/CLAUDE.md                      @Cjay-Cyber-2
+/package.json                   @Cjay-Cyber-2
+/package-lock.json              @Cjay-Cyber-2
+/.gitignore                     @Cjay-Cyber-2
+/.eslintrc.cjs                  @Cjay-Cyber-2
+/tsconfig.json                  @Cjay-Cyber-2
+/vitest.config.ts               @Cjay-Cyber-2
+/vitest.integration.config.ts   @Cjay-Cyber-2
+/prisma/seed.ts                 @Cjay-Cyber-2

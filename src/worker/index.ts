@@ -32,12 +32,13 @@
  * record in one transaction.
  */
 import { randomUUID } from "node:crypto";
-import pino from "pino";
 import { config, env } from "../config";
 import { prisma } from "../db";
+import { connectWithRetry } from "../lib/db-connect";
 import { isIntentExpired } from "../lib/time-bounds";
 import { stellar } from "../services/stellar";
 import { audit } from "../services/audit";
+import { AuditAction } from "../services/audit-actions";
 import { processPendingWebhookDeliveries } from "../services/webhook";
 import { expireStaleProposals } from "./cleanupProposals";
 import {
@@ -52,6 +53,7 @@ import {
 import { pollForConfirmation } from "../services/horizon-confirm";
 import { settlementPaymentIntent } from "../services/settlement-xdr";
 import { checkSettlementPreflight } from "../services/settlement-preflight";
+import { recordStatusTransitionInTransaction } from "../services/status-history";
 import {
   classifySettlementFailure,
   type SettlementFailureCategory,
@@ -62,6 +64,10 @@ import {
   type PollResult,
 } from "../services/anchor";
 import { applyAnchorSessionTransition, isTerminalAnchorStatus } from "../services/anchor-status";
+import {
+  applyWithdrawalTransition,
+  mapAnchorStatusToWithdrawalStatus,
+} from "../services/withdrawal-status";
 import { recordStatusTransition } from "../services/status-history";
 import {
   ANCHOR_RETRY_POLICY,
@@ -71,27 +77,52 @@ import {
   SETTLEMENT_RETRY_POLICY,
   type JobFailureCategory,
 } from "../services/job-retry";
-import { reconcileSettlements } from "../services/settlement-reconciliation";
+import {
+  RECONCILIATION_MAX_RETRIES,
+  reconcileSingleSettlement,
+  type SettlementReconciliationOutcome,
+} from "../services/settlement-reconciliation";
 import { reconcileAllTreasuryBalances } from "../services/treasuryService";
+import { processPendingTreasuryMultisig } from "./processPendingTreasuryMultisig";
 import { startReconciliation } from "./reconciliation";
 import { cleanupChallenges } from "./tasks/cleanup-challenges";
+import { syncPendingTransactionStatuses } from "./tasks/tx-status-sync";
 import { acquireWorkerLease, releaseWorkerLease } from "../services/worker-lock";
 import {
   type CorrelationContext,
   jobContext,
   loggerWithContext,
 } from "../lib/correlation";
+import { createLogger } from "../lib/logger";
+import { createGracefulShutdown, type ShutdownController } from "../lib/graceful-shutdown";
 import { jobLogger, type JobLogger } from "../lib/worker-logger";
+import {
+  CYCLE_TASK_RETRY_POLICY,
+  getWorkerHealth,
+  initWorkerHealth,
+  logHealthCritical,
+  logHealthHeartbeat,
+  recordCycleFailure,
+  recordCycleStart,
+  recordCycleSuccess,
+  recordTaskDeadLetter,
+  recordTaskFailure,
+  withRetry,
+} from "./health";
 
-const log = pino({ name: "worker" });
+const log = createLogger({ name: "worker" });
 
 /** Identifies this process in job leases, so it can release its own claims. */
 const WORKER_ID = randomUUID();
+
+// Bind the health registry to this process once, at module load.
+initWorkerHealth(WORKER_ID);
 
 /** Total submission attempts per settlement, including the first. */
 export const SETTLEMENT_MAX_RETRIES = SETTLEMENT_RETRY_POLICY.maxAttempts;
 
 let isShuttingDown = false;
+let activeWorkerShutdown: ShutdownController | undefined;
 
 /**
  * Sleep between in-cycle retries. Injectable so tests can drive the backoff
@@ -121,6 +152,8 @@ interface SettlementJob {
   expiresAt: Date | null;
   retryCount: number;
   status: string;
+  /** Last sanitized failure, used when a restarted worker finds the budget spent. */
+  failureReason: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -198,24 +231,32 @@ async function scheduleRetry(params: {
   const nextAttemptAt = new Date(Date.now() + delayMs);
   const leaseExpiresAt = new Date(nextAttemptAt.getTime() + config.WORKER_LEASE_TIMEOUT_MS);
 
-  await prisma.settlement.update({
-    where: { id: job.id },
-    data: {
-      retryCount: attempt,
-      nextAttemptAt,
-      errorCategory: category,
-      failureReason: reason,
-      leaseExpiresAt,
-    },
-  });
+  // The retry bookkeeping, the status-history entry, and the backoff decision
+  // describe one retry event; persist them in a single interactive transaction
+  // so a crash (or a database hiccup) between the writes can never leave a row
+  // whose retryCount, failure reason, and history disagree. A failure anywhere
+  // rolls both writes back and propagates: the worker's batch loop releases
+  // the lease and the next cycle re-claims the job from a consistent state.
+  await prisma.$transaction(async (tx) => {
+    await tx.settlement.update({
+      where: { id: job.id },
+      data: {
+        retryCount: attempt,
+        nextAttemptAt,
+        errorCategory: category,
+        failureReason: reason,
+        leaseExpiresAt,
+      },
+    });
 
-  await recordStatusTransition({
-    entityType: "settlement",
-    entityId: job.id,
-    newStatus: job.status,
-    reason,
-    source: "worker",
-  }).catch(() => undefined);
+    await recordStatusTransitionInTransaction(tx as never, {
+      entityType: "settlement",
+      entityId: job.id,
+      newStatus: job.status,
+      reason,
+      source: "worker",
+    });
+  });
 
   loggerWithContext(log, ctx).warn(
     {
@@ -278,6 +319,10 @@ async function failSettlement(params: {
       errorCategory: category,
       retryCount: attempt,
       nextAttemptAt: null,
+      // Durable dead-letter marker: the worker has stopped trying, whether the
+      // cause was permanent or the retry budget ran out. `status` also becomes
+      // "failed"; the timestamp makes exhausted jobs directly queryable.
+      deadLetteredAt: new Date(),
     },
   });
 
@@ -341,6 +386,53 @@ async function alreadyApplied(
   }
 }
 
+/**
+ * If the signed envelope's hash is already on the ledger, conclude the job
+ * from that outcome instead of submitting again (#1082). Returns true when the
+ * job was concluded (confirmed or failed) and the caller must stop.
+ */
+async function settleIfAlreadyApplied(
+  job: SettlementJob,
+  attempt: number,
+  ctx: CorrelationContext
+): Promise<boolean> {
+  const applied = await alreadyApplied(job);
+  if (!applied) return false;
+  if (applied.successful) {
+    loggerWithContext(log, ctx).warn(
+      {
+        jobType: "settlement",
+        jobId: job.id,
+        attempt,
+        outcome: "already_applied",
+        hash: applied.hash,
+      },
+      "transaction already applied on the ledger; not resubmitting"
+    );
+    await transitionSettlement(
+      job,
+      "confirmed",
+      {
+        stellarTxHash: applied.hash,
+        retryCount: 0,
+        errorCategory: null,
+        failureReason: null,
+        nextAttemptAt: null,
+      },
+      true
+    );
+    return true;
+  }
+  await failSettlement({
+    job,
+    attempt,
+    category: "permanent",
+    reason: `Transaction ${applied.hash} failed on Stellar`,
+    ctx,
+  });
+  return true;
+}
+
 /** Record a successful submission and verify it reached the ledger. */
 async function confirmSubmission(params: {
   job: SettlementJob;
@@ -358,12 +450,18 @@ async function confirmSubmission(params: {
     nextAttemptAt: null,
   });
 
+  // Best-effort, like `audit` everywhere outside a caller-owned transaction:
+  // the transition above already committed with its own atomic audit record,
+  // so this informational line must never turn a *completed* submission into
+  // a failed job.
   await audit({
     userId: null,
     groupId: job.groupId,
+    actorType: "worker",
     action: "settlement.submitted_to_stellar",
     entityType: "settlement",
     entityId: job.id,
+    correlationId: `job_settlement_${job.id}`,
     outcome: "success",
     metadata: { stellarTxHash: hash, attempt },
   });
@@ -439,6 +537,28 @@ export async function processSettlementJob(
   ctx: CorrelationContext
 ): Promise<void> {
   const jobLog = loggerWithContext(log, ctx);
+  const policy = SETTLEMENT_RETRY_POLICY;
+
+  // A process can die after recordAttemptStarted() commits the final attempt
+  // but before the submission outcome is known. Such a row is still in a
+  // submittable status with retryCount === maxAttempts; without this guard no
+  // future cycle would even look at it (the loop below would not run), leaving
+  // a settlement stuck forever. Terminalise it as a dead letter instead.
+  if (job.retryCount >= policy.maxAttempts) {
+    const previousFailure = job.failureReason
+      ? ` Last error: ${job.failureReason}`
+      : "";
+    await failSettlement({
+      job,
+      attempt: job.retryCount,
+      category: "permanent",
+      reason:
+        `Retry budget exhausted after ${job.retryCount} of ` +
+        `${policy.maxAttempts} attempts.${previousFailure}`,
+      ctx,
+    });
+    return;
+  }
 
   if (!job.transactionXdr) {
     await failSettlement({
@@ -502,11 +622,21 @@ export async function processSettlementJob(
     job.status = "verifying";
   }
 
-  const policy = SETTLEMENT_RETRY_POLICY;
   let attempt = job.retryCount;
 
   while (attempt < policy.maxAttempts) {
     attempt += 1;
+
+    // Idempotency: a job a previous worker already attempted (retryCount > 0)
+    // may have crashed after Horizon accepted the envelope but before the
+    // outcome was recorded. Look the envelope's hash up before submitting
+    // again so such a job is concluded, never double-submitted. Retries within
+    // this loop already run this check for indeterminate failures, and a
+    // transient failure is one that demonstrably did not take effect.
+    if (attempt === job.retryCount + 1 && job.retryCount > 0) {
+      if (await settleIfAlreadyApplied(job, attempt, ctx)) return;
+    }
+
     await recordAttemptStarted(job, attempt);
 
     try {
@@ -534,42 +664,7 @@ export async function processSettlementJob(
 
       if (category === "indeterminate") {
         // The call may have taken effect. Check the ledger before deciding.
-        const applied = await alreadyApplied(job);
-if (applied?.successful) {
-        jobLog.warn(
-          {
-            jobType: "settlement",
-            jobId: job.id,
-            attempt,
-            outcome: "already_applied",
-            hash: applied.hash,
-          },
-          "submission response was lost but the transaction had applied"
-        );
-        await transitionSettlement(
-          job,
-          "confirmed",
-          {
-            stellarTxHash: applied.hash,
-            retryCount: 0,
-            errorCategory: null,
-            failureReason: null,
-            nextAttemptAt: null,
-          },
-          true
-        );
-        return;
-      }
-        if (applied && !applied.successful) {
-          await failSettlement({
-            job,
-            attempt,
-            category: "permanent",
-            reason: `Transaction ${applied.hash} failed on Stellar`,
-            ctx,
-          });
-          return;
-        }
+        if (await settleIfAlreadyApplied(job, attempt, ctx)) return;
         // Horizon has no record of it: nothing applied, so retry as transient.
         category = "transient";
       }
@@ -615,6 +710,7 @@ function toSettlementJob(row: {
   expiresAt?: Date | null;
   retryCount: number;
   status: string;
+  failureReason?: string | null;
   from: { stellarPublicKey: string };
   to: { stellarPublicKey: string };
 }): SettlementJob {
@@ -632,6 +728,7 @@ function toSettlementJob(row: {
     expiresAt: row.expiresAt ?? null,
     retryCount: row.retryCount,
     status: row.status,
+    failureReason: row.failureReason ?? null,
   };
 }
 
@@ -647,7 +744,9 @@ export async function processSubmittedSettlements(): Promise<void> {
     where: {
       status: { in: [...SUBMITTABLE_STATUSES] },
       transactionXdr: { not: null },
-      retryCount: { lt: SETTLEMENT_RETRY_POLICY.maxAttempts },
+      // Deliberately not filtered on retryCount < maxAttempts: a row whose
+      // final attempt was recorded just before a crash must still be picked up
+      // so processSettlementJob can dead-letter it instead of leaving it stuck.
       AND: [
         { OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
         { OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }] },
@@ -700,7 +799,12 @@ export async function recoverStaleSettlements(): Promise<number> {
   const now = new Date();
   const { count } = await prisma.settlement.updateMany({
     where: {
-      status: { in: [...SUBMITTABLE_STATUSES] },
+      // pending_confirmation and needs_review are included: their
+      // reconciliation runs under the same lease regime, so a crash mid-check
+      // must free the row the same way a crash mid-submission does.
+      status: {
+        in: [...SUBMITTABLE_STATUSES, "pending_confirmation", "needs_review"],
+      },
       leaseExpiresAt: { lt: now },
     },
     data: { claimedBy: null, claimedAt: null, leaseExpiresAt: null },
@@ -713,6 +817,175 @@ export async function recoverStaleSettlements(): Promise<number> {
     );
   }
   return count;
+}
+
+// ---------------------------------------------------------------------------
+// pending_confirmation + needs_review reconciliation
+// ---------------------------------------------------------------------------
+
+/** The settlement statuses the reconciliation job owes a Horizon check. */
+// pending_confirmation: the hash's confirmation is still being verified under
+//   the bounded retry budget in reconcileSingleSettlement.
+// needs_review: a submission whose on-chain outcome could not be observed
+//   (Horizon had no record yet, or stopped answering — see confirmSubmission).
+//   The hash is recorded, so the same read-only Horizon check applies: found
+//   and successful → confirmed, found and failed → failed, still silent →
+//   demoted to pending_confirmation where the retry budget governs.
+const RECONCILABLE_STATUSES = ["pending_confirmation", "needs_review"] as const;
+
+/**
+ * Take exclusive ownership of a pending-confirmation or needs-review
+ * reconciliation.
+ *
+ * Same conditional-update lease as settlement submission: the row must still
+ * be in a reconcilable status, still be on the attempt this worker read, and
+ * must not carry a live lease. Two workers racing on one row produce exactly
+ * one update with `count === 1`.
+ */
+async function claimPendingConfirmation(job: {
+  id: string;
+  retryCount: number;
+}): Promise<boolean> {
+  if (isShuttingDown) return false;
+  const now = new Date();
+
+  const { count } = await prisma.settlement.updateMany({
+    where: {
+      id: job.id,
+      status: { in: [...RECONCILABLE_STATUSES] },
+      retryCount: job.retryCount,
+      AND: [
+        { OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }] },
+      ],
+    },
+    data: {
+      claimedBy: WORKER_ID,
+      claimedAt: now,
+      leaseExpiresAt: leaseDeadline(),
+    },
+  });
+
+  return count === 1;
+}
+
+/**
+ * One cycle of pending-confirmation/needs-review reconciliation: pick up
+ * every settlement whose on-chain outcome is unresolved — a submitted
+ * transaction not yet confirmed (`pending_confirmation`) or one whose
+ * confirmation response was lost (`needs_review`) — claim it, ask Horizon
+ * which of the three outcomes it reached, and let the state machine persist
+ * it.
+ *
+ * Issue #541: `needs_review` rows were never revisited before this job
+ * covered them. A settlement that reached `needs_review` — submitted, hash
+ * recorded, but Horizon went quiet before pollForConfirmation could report
+ * an outcome — was terminal in practice: the API could not confirm it and
+ * nothing ever asked Horizon again, leaving an actually-settled expense
+ * stuck as unsettled. Both statuses are the same question ("did this hash
+ * land?") with an answer only Horizon holds, so both are reconciled here.
+ * One cycle of pending_confirmation / needs_review reconciliation: pick up
+ * every row that owes an on-chain answer, claim it, ask Horizon which of the
+ * three outcomes it reached, and let the state machine persist it.
+ *
+ * A Horizon lookup that comes back empty is deliberately *not* a resolution:
+ * the transaction was submitted but is not on the ledger yet, so the row keeps
+ * its status, its retry count climbs, and the bounded budget in
+ * reconcileSingleSettlement decides when enough silence is enough.
+ *
+ * Read-only against Horizon — nothing here ever calls submitPayment. Reusing
+ * the claim means a worker that dies mid-check leaves its lease behind, and
+ * the row is picked up again after the lease lapses instead of being checked
+ * by two processes at once.
+ */
+export async function reconcilePendingSettlements(): Promise<void> {
+  const rows = await prisma.settlement.findMany({
+    where: {
+      status: { in: [...RECONCILABLE_STATUSES] },
+      stellarTxHash: { not: null },
+      AND: [
+        { OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: new Date() } }] },
+      ],
+    },
+    include: {
+      to: { select: { stellarPublicKey: true } },
+    },
+    take: config.WORKER_BATCH_SIZE,
+    orderBy: { updatedAt: "asc" as const },
+  });
+
+  if (rows.length === 0) return;
+
+  let checked = 0;
+  const outcomes: Record<SettlementReconciliationOutcome, number> = {
+    confirmed: 0,
+    failed: 0,
+    pending: 0,
+    expired: 0,
+  };
+
+  for (const row of rows) {
+    if (isShuttingDown) break;
+
+    // Hashless rows have nothing to check against Horizon. The candidate query
+    // already filters on a recorded hash; this guard keeps the loop safe even
+    // if that filter and this loop ever drift apart.
+    if (!row.stellarTxHash) continue;
+
+    if (!(await claimPendingConfirmation(row))) continue;
+
+    const ctx = jobContext("reconciliation", row.id);
+    checked += 1;
+
+    try {
+      const outcome = await reconcileSingleSettlement(
+        {
+          id: row.id,
+          groupId: row.groupId,
+          stellarTxHash: row.stellarTxHash,
+          retryCount: row.retryCount,
+          pendingSince: row.submittedAt ?? row.createdAt,
+          shortCode: row.shortCode,
+          expenseId: row.expenseId,
+          amount: String(row.amount),
+          assetCode: row.assetCode,
+          assetIssuer: row.assetIssuer,
+          destinationPublicKey: row.to.stellarPublicKey,
+          status: row.status,
+        },
+        RECONCILIATION_MAX_RETRIES,
+        ctx
+      );
+      outcomes[outcome] += 1;
+    } catch (error) {
+      // One row blowing up must not take the batch — or the worker — down.
+      outcomes.pending += 1;
+      loggerWithContext(log, ctx).error(
+        {
+          jobType: "reconciliation",
+          jobId: row.id,
+          outcome: "error",
+          hash: row.stellarTxHash,
+          reason: safeFailureMessage(error),
+        },
+        "unexpected error reconciling pending settlement"
+      );
+    } finally {
+      await releaseSettlement(row.id);
+    }
+  }
+
+  log.info(
+    {
+      jobType: "reconciliation",
+      outcome: "batch_reconciled",
+      checked,
+      confirmed: outcomes.confirmed,
+      failed: outcomes.failed,
+      expired: outcomes.expired,
+      stillPending: outcomes.pending,
+    },
+    "reconciled pending_confirmation and needs_review settlements against Horizon"
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -799,11 +1072,14 @@ async function reconcileSingleAnchor(
     // no retry can change (rejected a request, returned garbage), so move the
     // session to error rather than burning the retry budget on it.
     if (result.errorCategory === "permanent") {
+      // The status_history row is written inside the transition's own
+      // transaction, only if the transition actually lands.
       await applyAnchorSessionTransition({
         sessionId: job.id,
         nextStatus: "error",
         source: "poll",
         expectedCurrentStatus: job.status,
+        reason,
         extraData: {
           lastPolledAt: now,
           failureReason: reason,
@@ -812,13 +1088,6 @@ async function reconcileSingleAnchor(
           retryCount: 0,
         } as never,
       });
-      await recordStatusTransition({
-        entityType: "anchor_session",
-        entityId: job.id,
-        newStatus: "error",
-        reason,
-        source: "worker",
-      }).catch(() => undefined);
       jobLog.error(
         {
           jobType: "anchor",
@@ -833,6 +1102,9 @@ async function reconcileSingleAnchor(
       return;
     }
 
+    // Transient failures are retried with exponential backoff
+    const delayMs = retryDelayMs(attempt, ANCHOR_RETRY_POLICY);
+    
     await prisma.anchorSession.update({
       where: { id: job.id },
       data: {
@@ -842,30 +1114,62 @@ async function reconcileSingleAnchor(
         errorCategory,
         nextAttemptAt: exhausted
           ? null
-          : new Date(Date.now() + retryDelayMs(attempt, ANCHOR_RETRY_POLICY)),
+          : new Date(Date.now() + delayMs),
       },
     });
 
     if (exhausted) {
+      // Dead-letter handling: mark as permanently failed after exhausting retries
+      await applyAnchorSessionTransition({
+        sessionId: job.id,
+        nextStatus: "error",
+        source: "poll",
+        expectedCurrentStatus: job.status,
+        reason: `${reason} (retries exhausted after ${attempt} attempts)`,
+        extraData: {
+          lastPolledAt: now,
+          failureReason: `${reason} (retries exhausted after ${attempt} attempts)`,
+          errorCategory: "permanent",
+          nextAttemptAt: null,
+          retryCount: 0,
+        } as never,
+      });
       jobLog.error(
         {
           jobType: "anchor",
           jobId: job.id,
           attempt,
-          outcome: "failed",
+          maxAttempts: ANCHOR_RETRY_POLICY.maxAttempts,
+          outcome: "dead_letter",
+          category: "permanent",
           reason,
         },
-        "anchor poll failed with terminal error"
+        "anchor poll retries exhausted - marked as dead letter"
+      );
+    } else {
+      jobLog.warn(
+        {
+          jobType: "anchor",
+          jobId: job.id,
+          attempt,
+          maxAttempts: ANCHOR_RETRY_POLICY.maxAttempts,
+          outcome: "retry_scheduled",
+          category: errorCategory,
+          nextDelayMs: delayMs,
+          nextAttemptAt: new Date(Date.now() + delayMs).toISOString(),
+          reason,
+        },
+        "anchor poll failed - retry scheduled with exponential backoff"
       );
     }
     return;
   }
 
   // ── unknown anchor status ────────────────────────────────────────────────
-  // A recognised-but-unknown raw status maps to pending_anchor and stays
-  // retryable. Emit an explicit, operationally useful entry so operators can
-  // spot a future anchor that introduced a status we cannot classify — but
-  // never treat it as a failure or overwrite a terminal state.
+  // A status outside the SEP-24 set is not a failure, but it is not a state
+  // Mergepay can interpret either, so it is never persisted: the session
+  // keeps its last known status and stays eligible for the next poll. The
+  // warning lets operators spot an anchor that introduced a new status.
   if (result.recognized === false) {
     jobLog.warn(
       {
@@ -873,11 +1177,22 @@ async function reconcileSingleAnchor(
         jobId: job.id,
         attempt,
         outcome: "retry_scheduled",
-        category: result.category ?? "unknown",
-        status: result.status,
+        localStatus: job.status,
+        rawStatus: result.rawStatus,
       },
-      `anchor reported an unrecognized SEP-24 status '${result.rawStatus}' — kept pending and will keep polling`
+      "anchor reported an unrecognized SEP-24 status — kept the current state and will keep polling"
     );
+    await prisma.anchorSession.update({
+      where: { id: job.id },
+      data: {
+        lastPolledAt: now,
+        failureReason: null,
+        errorCategory: null,
+        nextAttemptAt: null,
+        retryCount: 0,
+      },
+    });
+    return;
   }
 
   // ── status unchanged ─────────────────────────────────────────────────────
@@ -925,6 +1240,12 @@ async function reconcileSingleAnchor(
     nextStatus: result.status,
     source: "poll",
     expectedCurrentStatus: job.status,
+    rawStatus: result.rawStatus ?? undefined,
+    // For a failure the poll's own message is the whole story; for every other
+    // status the anchor's text is what the user should see, and it was
+    // previously dropped here — leaving the transition's history row with no
+    // reason at all for the polls that advance most sessions.
+    reason: result.status === "error" ? result.message : result.statusMessage,
     extraData: {
       lastPolledAt: now,
       failureReason: result.status === "error" ? result.message ?? null : null,
@@ -952,14 +1273,6 @@ async function reconcileSingleAnchor(
     return;
   }
 
-  await recordStatusTransition({
-    entityType: "anchor_session",
-    entityId: job.id,
-    newStatus: result.status,
-    reason: result.status === "error" ? result.message ?? undefined : undefined,
-    source: "worker",
-  }).catch(() => undefined);
-
   jobLog.info(
     {
       jobType: "anchor",
@@ -974,9 +1287,11 @@ async function reconcileSingleAnchor(
 
   if (AUDITABLE_ANCHOR_STATUSES.has(result.status)) {
     await audit({
+      actorType: "worker",
       action: `anchor.session.${result.status}`,
       entityType: "anchor_session",
       entityId: job.id,
+      correlationId: `job_anchor_${job.id}`,
       outcome: result.status === "error" ? "failure" : "success",
       metadata: {
         previousStatus: job.status,
@@ -1070,6 +1385,259 @@ export async function reconcileAnchors(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// withdrawal reconciliation
+// ---------------------------------------------------------------------------
+
+interface WithdrawalJob {
+  id: string;
+  anchorTxId: string | null;
+  anchorToken: string | null;
+  status: string;
+  retryCount: number;
+}
+
+/**
+ * Poll one withdrawal and advance it if the anchor reported a new status.
+ *
+ * The fetch/parse layer is the same `anchorService.pollTransaction` the
+ * deposit side uses — timeout, retry, circuit breaker, and malformed-JSON
+ * classification live there, not here.
+ */
+async function reconcileSingleWithdrawal(
+  job: WithdrawalJob,
+  transferServer: string,
+  ctx: CorrelationContext
+): Promise<void> {
+  const jobLog = loggerWithContext(log, ctx);
+
+  if (!job.anchorToken || !job.anchorTxId) return;
+
+  const attempt = job.retryCount + 1;
+  const result: PollResult = await anchorService.pollTransaction({
+    transferServer,
+    token: job.anchorToken,
+    id: job.anchorTxId,
+  });
+
+  const now = new Date();
+
+  // A failed poll (timeout, unreachable anchor, HTTP error, malformed JSON)
+  // is now handled with retry logic similar to anchor sessions.
+  if (result.isError) {
+    const exhausted = attempt >= ANCHOR_RETRY_POLICY.maxAttempts;
+    const reason = safeFailureMessage(result.message);
+    const errorCategory: JobFailureCategory =
+      exhausted || result.errorCategory === "permanent" ? "permanent" : "transient";
+
+    // Permanent failures stop the withdrawal immediately.
+    //
+    // The failure has to be *persisted*, not just logged: the row is otherwise
+    // left in `processing` with no error category, so the next cycle selects
+    // it again and the anchor is polled forever on a request it already
+    // rejected. Funnelling the dead-letter through applyWithdrawalTransition
+    // records it with the same guarded update and audit row as every other
+    // withdrawal status change.
+    if (result.errorCategory === "permanent") {
+      await applyWithdrawalTransition({
+        withdrawalId: job.id,
+        nextStatus: "failed",
+        source: "poll",
+        extraData: {
+          failureReason: reason,
+          errorCategory: "permanent",
+          nextAttemptAt: null,
+          retryCount: 0,
+        },
+      });
+      jobLog.error(
+        {
+          jobType: "withdrawal",
+          jobId: job.id,
+          attempt,
+          outcome: "dead_letter",
+          category: "permanent",
+          reason,
+        },
+        "withdrawal poll failed with a permanent error"
+      );
+      return;
+    }
+
+    // Transient failures are retried with exponential backoff
+    const delayMs = retryDelayMs(attempt, ANCHOR_RETRY_POLICY);
+    
+    await prisma.withdrawal.update({
+      where: { id: job.id },
+      data: {
+        retryCount: attempt,
+        failureReason: reason,
+        errorCategory,
+        nextAttemptAt: exhausted
+          ? null
+          : new Date(Date.now() + delayMs),
+      },
+    });
+
+    if (exhausted) {
+      // Dead-letter handling: mark as permanently failed after exhausting retries
+      await prisma.withdrawal.update({
+        where: { id: job.id },
+        data: {
+          status: "failed",
+          failureReason: `${reason} (retries exhausted after ${attempt} attempts)`,
+          errorCategory: "permanent",
+          nextAttemptAt: null,
+          retryCount: 0,
+        },
+      });
+      jobLog.error(
+        {
+          jobType: "withdrawal",
+          jobId: job.id,
+          attempt,
+          maxAttempts: ANCHOR_RETRY_POLICY.maxAttempts,
+          outcome: "dead_letter",
+          category: "permanent",
+          reason,
+        },
+        "withdrawal poll retries exhausted - marked as dead letter"
+      );
+    } else {
+      jobLog.warn(
+        {
+          jobType: "withdrawal",
+          jobId: job.id,
+          attempt,
+          maxAttempts: ANCHOR_RETRY_POLICY.maxAttempts,
+          outcome: "retry_scheduled",
+          category: errorCategory,
+          nextDelayMs: delayMs,
+          nextAttemptAt: new Date(Date.now() + delayMs).toISOString(),
+          reason,
+        },
+        "withdrawal poll failed - retry scheduled with exponential backoff"
+      );
+    }
+    return;
+  }
+
+  // `result.status` is already normalized onto the anchor vocabulary by
+  // pollTransaction; this collapses it onto the coarser Withdrawal state
+  // map. Unrecognized intermediate statuses collapse to `processing`, which
+  // equals the current status, so they persist nothing.
+  const nextStatus = mapAnchorStatusToWithdrawalStatus(result.status);
+  if (nextStatus === job.status) {
+    return;
+  }
+
+  // applyWithdrawalTransition validates the move against the finite
+  // transition map and writes its audit record in the same database
+  // transaction as the status change; a duplicate or out-of-order result is
+  // a no-op rather than a regression.
+  const applied = await applyWithdrawalTransition({
+    withdrawalId: job.id,
+    nextStatus,
+    source: "poll",
+  });
+  if (!applied.changed) return;
+
+  jobLog.info(
+    {
+      jobType: "withdrawal",
+      jobId: job.id,
+      outcome: "advanced",
+      fromStatus: job.status,
+      toStatus: nextStatus,
+      rawStatus: result.rawStatus,
+    },
+    "withdrawal status advanced"
+  );
+}
+
+/**
+ * One cycle of SEP-24 withdrawal reconciliation.
+ *
+ * The deposit side (`reconcileAnchors`) polls every open `AnchorSession`;
+ * this is the missing mirror for the simpler `Withdrawal` record created by
+ * `POST /withdraw`, which previously advanced only when the anchor's webhook
+ * happened to arrive — a lost webhook left it in `processing` forever.
+ *
+ * Rows are selected only while they are non-terminal, carry an anchor
+ * transaction id, and carry the anchor JWT persisted at confirm time, so a
+ * completed/failed/expired/refunded withdrawal is never re-polled. There is
+ * deliberately no claim/lease here: polls are read-only and every write goes
+ * through applyWithdrawalTransition's guarded update, so a second worker
+ * racing this loop can only duplicate anchor *reads*, never a transition.
+ */
+export async function reconcileWithdrawals(): Promise<void> {
+  const now = new Date();
+  const withdrawals = await prisma.withdrawal.findMany({
+    where: {
+      status: "processing",
+      anchorTxId: { not: null },
+      anchorToken: { not: null },
+      retryCount: { lt: ANCHOR_RETRY_POLICY.maxAttempts },
+      AND: [
+        { OR: [{ errorCategory: null }, { errorCategory: { not: "permanent" } }] },
+        { OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
+      ],
+    },
+    orderBy: { updatedAt: "asc" as const },
+    take: config.WORKER_BATCH_SIZE,
+  });
+
+  if (withdrawals.length === 0) return;
+
+  let transferServer: string;
+  try {
+    const toml = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
+    transferServer = toml.transferServerSep24;
+  } catch (error) {
+    // The anchor is unreachable entirely — skip the cycle rather than
+    // burning every row's poll on the same outage. Nothing is mutated.
+    log.warn(
+      {
+        jobType: "withdrawal",
+        jobId: "batch",
+        outcome: "skipped_cycle",
+        reason: safeFailureMessage(error),
+      },
+      "anchor TOML unavailable"
+    );
+    return;
+  }
+
+  for (const withdrawal of withdrawals) {
+    if (isShuttingDown) return;
+
+    const job: WithdrawalJob = {
+      id: withdrawal.id,
+      anchorTxId: withdrawal.anchorTxId,
+      anchorToken: withdrawal.anchorToken,
+      status: withdrawal.status,
+      retryCount: withdrawal.retryCount ?? 0,
+    };
+    const ctx = jobContext("withdrawal", job.id);
+
+    try {
+      await reconcileSingleWithdrawal(job, transferServer, ctx);
+    } catch (error) {
+      // One withdrawal's unexpected failure must never stop the rest of the
+      // batch — the same isolation reconcileAnchors gives its sessions.
+      loggerWithContext(log, ctx).error(
+        {
+          jobType: "withdrawal",
+          jobId: job.id,
+          outcome: "error",
+          reason: safeFailureMessage(error),
+        },
+        "unexpected error reconciling withdrawal"
+      );
+    }
+  }
+}
+
 /** Free anchor leases left behind by a crashed process. */
 export async function recoverStaleAnchorSessions(): Promise<number> {
   const { count } = await prisma.anchorSession.updateMany({
@@ -1118,15 +1686,106 @@ export async function deliverPendingWebhooks(): Promise<void> {
  */
 export async function expireStaleTreasuryProposals(): Promise<void> {
   const job = jobLogger("treasury_proposal_expiry", "batch", log);
-  const { expired, olderThan } = await expireStaleProposals();
+  const { expired, failed, skipped, scanned, olderThan } =
+    await expireStaleProposals({
+      onError: (proposalId, err) => {
+        job.error(err, { proposalId }, "treasury proposal expiration failed");
+      },
+    });
 
-  // Only speak up when something actually changed. A quiet sweep is the normal
-  // case and logging it every cycle would bury the runs that mattered.
-  if (expired > 0) {
+  // Only speak up when something actually changed or failed. A quiet sweep is
+  // the normal case and logging it every cycle would bury the runs that mattered.
+  if (expired > 0 || failed > 0) {
     job.log("completed", {
+      scanned,
       expired,
+      skipped,
+      failed,
       olderThan: olderThan.toISOString(),
     });
+  }
+}
+
+/**
+ * Run one cycle task under the issue-#708 retry wrapper.
+ *
+ * A transient database or Horizon error is retried in-cycle with bounded,
+ * jittered exponential backoff. When the budget is exhausted the failure is
+ * *recorded* three ways — health counters, a critical log line, and a durable
+ * `worker.task.dead_letter` audit row — and the cycle continues: one failing
+ * task must not starve the other eight.
+ *
+ * The audit row is what makes the dead letter survive a restart. A sweep task
+ * keeps no row of its own, so before it the only traces were process memory
+ * (`getWorkerHealth`) and one streamed log line, both of which are gone by the
+ * time an operator asks what the worker stopped doing.
+ */
+async function runCycleTask<T>(
+  taskName: string,
+  task: () => Promise<T>
+): Promise<void> {
+  try {
+    await withRetry(task, {
+      taskName,
+      policy: CYCLE_TASK_RETRY_POLICY,
+      // The worker's injectable delay, so tests drive the backoff schedule
+      // without real time passing (same pattern as the settlement loop).
+      sleep: delayFn,
+      onRetry: ({ attempt, delayMs, reason, error }) => {
+        recordTaskFailure(taskName);
+        log.warn(
+          {
+            jobType: "worker_cycle",
+            task: taskName,
+            attempt,
+            maxAttempts: CYCLE_TASK_RETRY_POLICY.maxAttempts,
+            outcome: "retry_scheduled",
+            nextDelayMs: delayMs,
+            reason,
+            err: error,
+          },
+          "worker cycle task retry scheduled"
+       );
+      },
+    });
+  } catch (error) {
+    // Budget exhausted (or a permanent/indeterminate failure): log critical,
+    // count it, persist the dead letter, and let the cycle go on. The `error`
+    // field carries the sanitized failure so log-based alerting sees the real
+    // cause.
+    recordTaskFailure(taskName);
+    recordTaskDeadLetter(taskName);
+    // Best-effort by design: `audit` swallows its own failures, so a broken
+    // audit store can never take down the rest of the cycle.
+    await audit({
+      userId: null,
+      groupId: null,
+      actorType: "worker",
+      action: AuditAction.WORKER_TASK_DEAD_LETTER,
+      entityType: "worker_task",
+      entityId: taskName,
+      correlationId: `job_worker_${taskName}_${Date.now()}`,
+      outcome: "failure",
+      metadata: {
+        jobType: "worker_cycle",
+        task: taskName,
+        reason: safeFailureMessage(error),
+        category: classifyJobFailure(error),
+        maxAttempts: CYCLE_TASK_RETRY_POLICY.maxAttempts,
+        workerId: WORKER_ID,
+      },
+    });
+    log.error(
+      {
+        jobType: "worker_cycle",
+        task: taskName,
+        outcome: "dead_letter",
+        reason: safeFailureMessage(error),
+        err: error,
+      },
+      "worker cycle task exhausted its retry budget"
+    );
+    throw error;
   }
 }
 
@@ -1141,34 +1800,79 @@ export async function runWorkerCycle(): Promise<void> {
     return;
   }
 
-  try {
-  // Recover first: a restart should adopt the previous process's work before
-  // looking for new jobs.
-  await Promise.allSettled([recoverStaleSettlements(), recoverStaleAnchorSessions()]);
+  // Health tracking (issue #708): the cycle is timed, its outcome recorded,
+  // and a structured heartbeat emitted on every run so log-based alerting can
+  // see the loop is alive (or that consecutive cycles keep failing).
+  recordCycleStart();
+  let failed = false;
 
-  await Promise.allSettled([
-    processSubmittedSettlements(),
-    reconcileAnchors(),
-    reconcileSettlements(),
-    reconcileAllTreasuryBalances(),
-    expireInvites(),
-    deliverPendingWebhooks(),
-    expireStaleTreasuryProposals(),
-    cleanupChallenges(),
-  ]);
+  try {
+    // Recover first: a restart should adopt the previous process's work before
+    // looking for new jobs. The recovery sweeps are cycle tasks like any other,
+    // so a transient database error during recovery is retried too.
+    const recoveryResults = await Promise.allSettled([
+      runCycleTask("recoverStaleSettlements", recoverStaleSettlements),
+      runCycleTask("recoverStaleAnchorSessions", recoverStaleAnchorSessions),
+    ]);
+    failed = recoveryResults.some((result) => result.status === "rejected");
+
+    const taskResults = await Promise.allSettled([
+      runCycleTask("processSubmittedSettlements", processSubmittedSettlements),
+      runCycleTask("reconcileAnchors", reconcileAnchors),
+      runCycleTask("reconcileWithdrawals", reconcileWithdrawals),
+      runCycleTask("reconcilePendingSettlements", reconcilePendingSettlements),
+      // Read-only status sync over pending transactions neither sibling claims:
+      // settlements whose confirmation poll was interrupted, and treasury
+      // intents someone may have submitted from their own wallet (issue #355).
+      runCycleTask("syncPendingTransactionStatuses", syncPendingTransactionStatuses),
+      runCycleTask("reconcileAllTreasuryBalances", reconcileAllTreasuryBalances),
+      // Broadcasts treasury multisig proposals that already met their
+      // signature threshold (#895). Built and unit-tested alongside the
+      // retry/dead-letter handler it uses, but never registered in the
+      // cycle: a ready proposal sat in the database until something else
+      // happened to poke it. runCycleTask gives it the same bounded,
+      // jittered retry on top of its own per-broadcast retry policy, and the
+      // same dead-letter trail as every other cycle task.
+      runCycleTask("processPendingTreasuryMultisig", () =>
+        processPendingTreasuryMultisig({ sleep: delayFn })
+      ),
+      runCycleTask("expireInvites", expireInvites),
+      runCycleTask("deliverPendingWebhooks", deliverPendingWebhooks),
+      runCycleTask("expireStaleTreasuryProposals", expireStaleTreasuryProposals),
+      runCycleTask("cleanupChallenges", cleanupChallenges),
+    ]);
+
+    // A cycle is "failed" when any task exhausted its retry budget — exactly
+    // the tasks that were previously swallowed by allSettled with no trace.
+    failed = failed || taskResults.some((r) => r.status === "rejected");
   } finally {
+    if (failed) {
+      recordCycleFailure("one or more cycle tasks exhausted their retry budget");
+    } else {
+      recordCycleSuccess();
+    }
+    logHealthHeartbeat(log);
+    if (
+      failed &&
+      getWorkerHealth().consecutiveFailures >=
+        config.WORKER_HEALTH_UNHEALTHY_THRESHOLD
+    )
+    {
+      logHealthCritical(
+        log,
+        "consecutive failed worker cycles reached the unhealthy threshold"
+      );
+    }
     await releaseWorkerLease(lease);
   }
 }
 
 export async function startWorker(): Promise<() => Promise<void>> {
+  activeWorkerShutdown?.dispose();
   const stopReconciliation = startReconciliation();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  // The cycle currently running, if any. Shutdown waits on this before it
-  // touches leases: a job that is mid-submission still owns its lease, and
-  // clearing it early is what would let a second worker resubmit the payment.
   let inFlight: Promise<void> | undefined;
 
   log.info({ workerId: WORKER_ID, intervalMs: config.WORKER_INTERVAL_MS }, "listening");
@@ -1192,80 +1896,76 @@ export async function startWorker(): Promise<() => Promise<void>> {
 
   void loop();
 
-  const shutdown = async (signal: NodeJS.Signals = "SIGINT"): Promise<void> => {
+  const close = async (signal: NodeJS.Signals): Promise<void> => {
     if (stopped) return;
     stopped = true;
-    // Set before draining: in-flight jobs finish the transition they started,
-    // but no new job is claimed while we wind down.
     isShuttingDown = true;
     if (timer) clearTimeout(timer);
     stopReconciliation();
 
-    const timeoutMs = Math.max(config.SHUTDOWN_TIMEOUT_MS, config.WORKER_SHUTDOWN_DRAIN_MS);
-    const timeoutHandle = setTimeout(() => {
-      log.error({ jobType: "worker_cycle", signal, timeoutMs }, "shutdown timed out, forcing exit");
-      if (!config.isTest) {
-        process.exit(1);
-      }
-    }, timeoutMs);
+    const timeoutMs = config.WORKER_SHUTDOWN_DRAIN_MS;
 
     try {
-      log.info({ jobType: "worker_cycle", signal, timeoutMs, outcome: "shutdown" }, "shutting down");
+      log.info(
+        { jobType: "worker_cycle", signal, outcome: "accepting_jobs_stopped" },
+        "stopped accepting new jobs"
+      );
 
-      // Wait for the running cycle, but not forever — a hung upstream must not
-      // hold the process open past the deployment's grace period.
       let drained = true;
       if (inFlight) {
         let drainTimer: ReturnType<typeof setTimeout> | undefined;
         const budget = new Promise<false>((resolve) => {
-          drainTimer = setTimeout(() => resolve(false), config.WORKER_SHUTDOWN_DRAIN_MS);
+          drainTimer = setTimeout(() => resolve(false), timeoutMs);
         });
         drained = await Promise.race([inFlight.then(() => true), budget]);
         if (drainTimer) clearTimeout(drainTimer);
       }
 
-      if (!drained) {
-        // A job is still running and still holds its lease. Releasing it now
-        // would invite a duplicate submission, so leave every lease in place and
-        // let it expire; the next worker recovers it through the normal path.
+      if (drained) {
+        log.info({ jobType: "worker_cycle", signal, outcome: "shutdown_drained" }, "in-flight work drained");
+        await Promise.allSettled([
+          prisma.settlement.updateMany({
+            where: { claimedBy: WORKER_ID },
+            data: { claimedBy: null, claimedAt: null, leaseExpiresAt: null },
+          }),
+          prisma.anchorSession.updateMany({
+            where: { claimedBy: WORKER_ID },
+            data: { claimedBy: null, claimedAt: null, leaseExpiresAt: null },
+          }),
+        ]);
+      } else {
         log.warn(
-          { jobType: "worker_cycle", outcome: "shutdown_drain_timeout" },
+          { jobType: "worker_cycle", signal, timeoutMs, outcome: "shutdown_drain_timeout" },
           "in-flight job outran the drain budget, leaving leases to expire"
         );
-        return;
       }
-
-      // Nothing of ours is running now, so releasing is safe: the next worker
-      // picks these up immediately instead of waiting for them to lapse.
-      await Promise.allSettled([
-        prisma.settlement.updateMany({
-          where: { claimedBy: WORKER_ID },
-          data: { claimedBy: null, claimedAt: null, leaseExpiresAt: null },
-        }),
-        prisma.anchorSession.updateMany({
-          where: { claimedBy: WORKER_ID },
-          data: { claimedBy: null, claimedAt: null, leaseExpiresAt: null },
-        }),
-      ]);
-      await prisma.$disconnect();
-
-      log.info({ jobType: "worker_cycle", signal, outcome: "shutdown_complete" }, "worker claims released");
     } catch (error) {
       log.error({ jobType: "worker_cycle", signal, reason: safeFailureMessage(error) }, "worker shutdown failed");
-      throw error;
     } finally {
-      clearTimeout(timeoutHandle);
-      if (!config.isTest) {
-        process.exit(0);
+      try {
+        await prisma.$disconnect();
+        log.info({ jobType: "worker_cycle", signal, outcome: "database_disconnected" }, "database disconnected");
+      } catch (error) {
+        log.error(
+          { jobType: "worker_cycle", signal, outcome: "database_disconnect_failed", reason: safeFailureMessage(error) },
+          "failed to disconnect the database cleanly"
+        );
       }
     }
-
   };
 
-  process.once("SIGINT", () => void shutdown("SIGINT"));
-  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  const controller = createGracefulShutdown({
+    logger: log,
+    timeoutMs: config.WORKER_SHUTDOWN_DRAIN_MS + config.SHUTDOWN_TIMEOUT_MS,
+    close,
+    exit: (code) => {
+      if (!config.isTest) process.exit(code);
+    },
+    logFields: { jobType: "worker_cycle" },
+  });
+  activeWorkerShutdown = controller;
 
-  return () => shutdown("SIGINT");
+  return () => controller.shutdown("SIGINT");
 }
 
 if (env.NODE_ENV !== "test") {
@@ -1275,5 +1975,16 @@ if (env.NODE_ENV !== "test") {
     console.error("❌ Critical configuration missing for worker. Exiting.");
     process.exit(1);
   }
-  void startWorker();
+  connectWithRetry(prisma, { logger: log })
+    .then(() => startWorker())
+    .catch(() => process.exit(1));
 }
+
+
+export {
+  executeWorkerJobWithRetry,
+  DEFAULT_WORKER_JOB_POLICY,
+  type WorkerJobExecutionOptions,
+  type WorkerJobExecutionResult,
+} from "./job-retry-handler";
+

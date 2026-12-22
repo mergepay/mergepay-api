@@ -78,7 +78,16 @@ describe("toProviderError", () => {
     };
     const err = toProviderError(sdkError, ctx) as ProviderError;
     expect(err.category).toBe("rejected");
-    expect(err.code).toBe("PROVIDER_REJECTED");
+    // Issue #810: a recognized ledger rejection carries its dedicated API code
+    // and an appropriate HTTP status instead of the generic PROVIDER_REJECTED.
+    expect(err.code).toBe("STELLAR_SEQUENCE_CONFLICT");
+    expect(err.status).toBe(409);
+    expect(err.retryable).toBe(false);
+    expect(err.details).toMatchObject({
+      hint: expect.any(String),
+      resultCodes: ["tx_bad_seq", "op_underfunded"],
+    });
+    // Only the validated result-code tokens survive into the message.
     expect(err.message).toContain("tx_bad_seq");
     expect(err.message).toContain("op_underfunded");
     // The raw upstream payload must never leak into the client-facing message.
@@ -87,9 +96,33 @@ describe("toProviderError", () => {
   });
 
   it("maps upstream 429 to rate_limited", () => {
-    const err = toProviderError({ response: { status: 429, data: {} } }, ctx) as ProviderError;
+    const err = toProviderError({
+      response: { status: 429, headers: { "Retry-After": "7" }, data: {} },
+    }, ctx) as ProviderError;
     expect(err.category).toBe("rate_limited");
     expect(err.retryable).toBe(true);
+    expect(err.status).toBe(503);
+    expect(err.code).toBe("SERVICE_UNAVAILABLE");
+    expect(err.retryAfterSeconds).toBe(7);
+    expect(err.details).toMatchObject({ hint: expect.any(String), retryAfterSeconds: 7 });
+  });
+
+  it("parses Retry-After HTTP dates on timeout-wrapped SDK errors", () => {
+    const retryAt = new Date(Date.now() + 5_000);
+    const err = toProviderError(
+      new TransportError("Horizon.loadAccount", {
+        response: {
+          status: 429,
+          headers: { get: () => retryAt.toUTCString() },
+          data: {},
+        },
+      }),
+      ctx,
+    ) as ProviderError;
+
+    expect(err.category).toBe("rate_limited");
+    expect(err.retryAfterSeconds).toBeGreaterThanOrEqual(0);
+    expect(err.retryAfterSeconds).toBeLessThanOrEqual(5);
   });
 
   it("maps upstream 5xx to unavailable", () => {
@@ -251,17 +284,25 @@ describe("stellar submission rejection (mocked Horizon)", () => {
     await expect(stellar.submitSigned(tx.toXDR())).rejects.toMatchObject({
       name: "ProviderError",
       category: "rejected",
-      code: "PROVIDER_REJECTED",
+      // Issue #810: tx_bad_seq maps onto its dedicated API code and status.
+      code: "STELLAR_SEQUENCE_CONFLICT",
+      status: 409,
     });
 
+    let thrown: unknown;
     try {
       await stellar.submitSigned(tx.toXDR());
-    } catch (err: any) {
-      expect(err.message).toContain("Stellar rejected the transaction");
-      expect(err.message).toContain("tx_bad_seq");
-      expect(classifyJobFailure(err)).toBe("permanent");
-      expect(JSON.stringify(err.message)).not.toContain("AAAA");
+    } catch (err) {
+      thrown = err;
     }
+    expect(thrown).toBeInstanceOf(ProviderError);
+    const rejection = thrown as ProviderError;
+    // The mapped, client-safe message plus the validated result-code tokens —
+    // never the caller's generic fallback text or the raw SDK payload.
+    expect(rejection.message).toContain("sequence is out of date");
+    expect(rejection.message).toContain("tx_bad_seq");
+    expect(classifyJobFailure(rejection)).toBe("permanent");
+    expect(JSON.stringify(rejection.message)).not.toContain("AAAA");
 
     submitSpy.mockRestore();
   });
@@ -306,7 +347,7 @@ describe("route-level provider failure responses", () => {
   it("answers an escaping transport failure with a safe 502 envelope", async () => {
     const res = await app.inject({ method: "GET", url: "/test/provider-transport" });
     expect(res.statusCode).toBe(502);
-    expect(res.json().code).toBe("UPSTREAM_ERROR");
+    expect(res.json().error.code).toBe("UPSTREAM_ERROR");
   });
 
   it("distinguishes a provider rejection by its machine-readable code", async () => {
@@ -315,7 +356,7 @@ describe("route-level provider failure responses", () => {
     const body = res.json();
     expect(body.code).toBe("PROVIDER_REJECTED");
     expect(body.message).toBe("Stellar rejected the transaction: tx_bad_seq");
-    expect(body.error).toBe("PROVIDER_REJECTED");
+    expect(body.error.code).toBe("PROVIDER_REJECTED");
   });
 
   it("keeps unexpected errors on the generic internal-error path", async () => {

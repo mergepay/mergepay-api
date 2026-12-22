@@ -10,9 +10,9 @@
  *    key and an equivalent payload returns the original settlement and XDR
  *    instead of creating a second record.
  *  - **submission** (`POST /settlements/:id/confirm`) accepts the wallet's
- *    signed envelope. `Idempotency-Key` is **required** here — this is the
- *    request that leads to money moving, and a retry that slipped through
- *    could mean a second on-chain payment.
+ *    signed envelope. `Idempotency-Key` is optional but honoured here: existing
+ *    clients keep working, and a wallet that retries with the same key gets its
+ *    original response instead of a second on-chain submission.
  *
  * The API never holds a private key. Everything Horizon-facing lives in
  * src/services/stellar.ts so it can be mocked in tests.
@@ -20,19 +20,38 @@
 import { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../db";
-import { openApiBody, openApiEnvelope, openApiIdParams } from "../lib/openapi";
+import {
+  openApiBody,
+  openApiEnvelope,
+  openApiErrorResponses,
+  openApiIdParams,
+  openApiResponse,
+} from "../lib/openapi";
 import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
-import { requireMembership } from "../services/access";
+import { requireActiveMembership, requireMembership } from "../services/access";
+import { requireGroupRole } from "../plugins/group-access";
 import { stellar, memoText } from "../services/stellar";
 import { validateSettlementXdr } from "../services/settlement-xdr";
 import { shortCode } from "../services/codes";
-import { audit, auditTx } from "../services/audit";
+import { audit, logActionTx } from "../services/audit";
+import { AuditAction } from "../services/audit-actions";
+import { settlementFailureFields } from "../services/settlement-failure";
 import { rateLimited } from "../lib/rate-limit";
 import {
+  listGroupSettlements,
+  settlementListQuerySchema,
+} from "../services/settlement-history";
+import {
+  assertValidRange as assertValidLedgerRange,
+  includesType as includesLedgerType,
+  ledgerDateFilter,
+  ledgerQuerySchema,
+} from "../services/ledger";
+import {
   readIdempotencyKey,
-  requireIdempotencyKey,
+  readIdempotentResponse,
   runIdempotent,
 } from "../services/idempotency";
 import {
@@ -44,22 +63,28 @@ import {
   buildPage,
   cursorFilter,
   cursorOrderBy,
-  paginationQuerySchema,
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
 import {
-  loadGroupBalancesWithSuggestions,
+  loadGroupBalancesWithSuggestionsByAsset,
   groupPrimaryAsset,
+  verifySettlementLimit,
 } from "../services/group-balances";
-import { calculateSimplifiedDebts } from "../services/settlement";
-import { validateAsset, validateAmount } from "../services/assets";
-import { refineStellarAsset, stellarAmountSchema } from "../lib/stellar-validation";
+import { balanceAssetKey, type Suggestion } from "../services/settlement";
 import {
-  intentExpiry,
-  intentValiditySchema,
-  secondsUntilExpiry,
-} from "../lib/time-bounds";
+  freeformSettlementPayloadSchema,
+  settleExpenseBodySchema,
+  settlementConfirmPayloadSchema,
+  settlementExecutePayloadSchema,
+  type FreeformSettlementPayload,
+  type SettleExpensePayload,
+  type SettlementConfirmPayload,
+  type SettlementExecutePayload,
+} from "../schemas/expense";
+import { settlementIntentSchema, settlementShareSchema } from "../validations/settlement";
+import { validateRequest } from "../middleware/validate-request";
+import { intentExpiry, secondsUntilExpiry } from "../lib/time-bounds";
 import {
   isTerminalSettlementStatus,
   resolveSettlementStatus,
@@ -73,10 +98,16 @@ import {
   evaluatePreflight,
 } from "../services/settlement-preflight";
 
-const settlementInclude = { from: true, to: true, statusHistory: true } as const;
+// `StatusHistory` is a polymorphic table keyed by `(entityType, entityId)` with
+// no foreign key, so Prisma cannot include it from a settlement. Asking for it
+// was a `PrismaClientValidationError` — every route below 500s before this line
+// is reached. Read history with `getStatusHistory()` instead.
+const settlementInclude = { from: true, to: true } as const;
 
 /** Every route in this file takes a single opaque resource id. */
 const idParamSchema = z.object({ id: z.string().min(1).max(64) });
+
+type ConfirmResponse = { settlement: ReturnType<typeof serializeSettlement> };
 
 /**
  * A settlement's public identifier: either its cuid or its short code. Both are
@@ -91,16 +122,15 @@ const settlementIdParamSchema = z.object({
     .regex(/^[A-Za-z0-9_-]+$/, "Not a valid settlement identifier"),
 });
 
-/**
- * Execution takes the settlement id in the body rather than the path. The
- * idempotency reservation hashes the body, so putting every field that defines
- * the request there is what makes "same key, different request" detectable at
- * all — a path parameter would sit outside the hash.
+/*
+ * Request bodies are validated by the shared schemas in
+ * src/validations/settlement.ts (#644). Execution takes the settlement id in
+ * the body rather than the path: the idempotency reservation hashes the body,
+ * so putting every field that defines the request there is what makes "same
+ * key, different request" detectable at all — a path parameter would sit
+ * outside the hash. Those schemas are strict, bounded, and asset/amount-aware;
+ * this file does not re-declare them.
  */
-const executeBodySchema = z.object({
-  settlementId: z.string().min(1).max(64),
-  signedXdr: z.string().min(1),
-});
 
 /** Request-body schemas used for OpenAPI documentation of the settlement
  * creation routes (both routes validate the payload with Zod in-handler; the
@@ -156,30 +186,30 @@ export default async function settlementRoutes(app: FastifyInstance) {
     "/expenses/:id/settle",
     {
       ...createLimit,
+      // The body is validated by `validateRequest` before the handler runs
+      // (#1095); the group plugin keeps the membership guard ahead of it, so a
+      // non-member still gets 403 rather than a 400 about the body.
+      preHandler: [
+        requireGroupRole("member", { param: "id", fromExpense: true, active: true }),
+        validateRequest({ params: idParamSchema, body: settleExpenseBodySchema }),
+      ],
       schema: {
         tags: ["Settlements"],
         summary: "Settle your share of an expense",
         params: openApiIdParams(),
         body: openApiBody(settleBodyDocSchema),
-        response: openApiEnvelope("settlement"),
+        response: {
+          ...openApiEnvelope("settlement"),
+          ...openApiErrorResponses(400, 401, 403, 404, 409, 429),
+        },
       },
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id: expenseId } = idParamSchema.parse(req.params);
-    const body = z
-      .object({
-        assetCode: z.string().min(1).max(12).optional(),
-        assetIssuer: z.string().nullable().optional(),
-        // A client may ask for a *shorter* signing window than the default; the
-        // schema bounds the request and the server clock decides the deadline.
-        validitySeconds: intentValiditySchema.optional(),
-      })
-      .superRefine((val, ctx) => {
-        // assetCode omitted means "use the expense's own asset" — already validated at creation.
-        if (val.assetCode !== undefined) refineStellarAsset(ctx, val.assetCode, val.assetIssuer);
-      })
-      .parse(req.body ?? {});
+    const { id: expenseId } = req.params as { id: string };
+    // Validated by the preHandler: the optional asset override and the
+    // signing window. assetCode omitted means "use the expense's own asset".
+    const body = req.body as SettleExpensePayload;
     const idempotencyKey = readIdempotencyKey(req.headers);
 
     const expense = await prisma.expense.findUnique({
@@ -187,7 +217,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
       include: { shares: true, payer: true },
     });
     if (!expense) throw Errors.notFound("Expense not found");
-    await requireMembership(expense.groupId, auth.id);
+    await requireActiveMembership(expense.groupId, auth.id);
 
     const payerMembership = await prisma.groupMember.findUnique({
       where: { groupId_userId: { groupId: expense.groupId, userId: expense.payerUserId } },
@@ -205,6 +235,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
     if (expense.payerUserId === auth.id) {
       throw Errors.badRequest("payer_share", "You are the payer of this expense");
     }
+
+    // The share being settled is the amount that will move on-chain. Validate
+    // it against the same stroop-exact rules as a request amount, so a corrupt
+    // row fails here instead of producing an unbuildable envelope later.
+    const share = settlementShareSchema.parse({
+      userId: auth.id,
+      amount: myShare.shareAmount.toString(),
+    });
 
     const assetCode = body.assetCode ?? expense.assetCode;
     const assetIssuer =
@@ -280,17 +318,24 @@ export default async function settlementRoutes(app: FastifyInstance) {
           data: { status: "settling" },
         });
 
-        await auditTx(tx, {
-          userId: auth.id,
+        await logActionTx(tx, {
+        correlationId: req.id,
+          actorId: auth.id,
           groupId: expense.groupId,
-          action: "settlement.create",
-          entityType: "settlement",
-          entityId: settlement.id,
+          action: AuditAction.SETTLEMENT_CREATE,
+          resourceType: "settlement",
+          resourceId: settlement.id,
           metadata: {
             from: auth.id,
             to: expense.payerUserId,
-            amount: myShare.shareAmount,
+            amount: myShare.shareAmount.toString(),
             assetCode,
+            assetIssuer,
+            expenseId: expense.id,
+            // Split breakdown: how many participants shared this expense, and
+            // how many of those shares were already settled before this one.
+            shareCount: expense.shares.length,
+            settledShareCount: expense.shares.filter((s) => s.status === "settled").length,
           },
         });
 
@@ -299,7 +344,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
           toPublicKey: expense.payer.stellarPublicKey,
           assetCode,
           assetIssuer,
-          amount: myShare.shareAmount.toString(),
+          amount: share.amount,
           memoCode: code,
           validitySeconds,
         });
@@ -320,28 +365,27 @@ export default async function settlementRoutes(app: FastifyInstance) {
     "/groups/:id/settlements",
     {
       ...createLimit,
+      preHandler: [
+        requireGroupRole("member", { param: "id", active: true }),
+        validateRequest({ params: idParamSchema, body: freeformSettlementPayloadSchema }),
+      ],
       schema: {
         tags: ["Settlements"],
         summary: "Settle up against a group's net balance",
         params: openApiIdParams(),
         body: openApiBody(freeformSettleBodyDocSchema),
-        response: openApiEnvelope("settlement"),
+        response: {
+          ...openApiEnvelope("settlement"),
+          ...openApiErrorResponses(400, 401, 403, 404, 429),
+        },
       },
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id: groupId } = idParamSchema.parse(req.params);
-    await requireMembership(groupId, auth.id);
-    const body = z
-      .object({
-        toUserId: z.string(),
-        amount: stellarAmountSchema,
-        assetCode: z.string().min(1).max(12),
-        assetIssuer: z.string().nullable().optional(),
-        validitySeconds: intentValiditySchema.optional(),
-      })
-      .superRefine((val, ctx) => refineStellarAsset(ctx, val.assetCode, val.assetIssuer))
-      .parse(req.body);
+    const { id: groupId } = req.params as { id: string };
+    // Recipient id, on-chain amount, asset, and signing window were all
+    // validated by the preHandler before any lookup or write.
+    const body = req.body as FreeformSettlementPayload;
     const idempotencyKey = readIdempotencyKey(req.headers);
 
     if (body.toUserId === auth.id) {
@@ -360,6 +404,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
       resourceId: groupId,
       payload: body,
       operation: async (tx) => {
+        await verifySettlementLimit(
+          tx,
+          groupId,
+          auth.id,
+          body.toUserId,
+          body.amount
+        );
+
         const code = shortCode();
         const { expiresAt, validitySeconds } = intentExpiry(body.validitySeconds);
         const settlement = await tx.settlement.create({
@@ -386,17 +438,23 @@ export default async function settlementRoutes(app: FastifyInstance) {
           source: "api",
         });
 
-        await auditTx(tx, {
-          userId: auth.id,
+        await logActionTx(tx, {
+        correlationId: req.id,
+          actorId: auth.id,
+          actorPublicKey: auth.stellarPublicKey,
           groupId,
-          action: "settlement.create",
-          entityType: "settlement",
-          entityId: settlement.id,
+          action: AuditAction.SETTLEMENT_CREATE,
+          resourceType: "settlement",
+          resourceId: settlement.id,
           metadata: {
             from: auth.id,
             to: body.toUserId,
             amount: body.amount,
             assetCode: body.assetCode,
+            assetIssuer: body.assetIssuer ?? null,
+            // A freeform settle-up against the group's net balance, not tied
+            // to a single expense's share split.
+            freeform: true,
           },
         });
 
@@ -422,18 +480,59 @@ export default async function settlementRoutes(app: FastifyInstance) {
   });
 
   // -- confirm (submit signed xdr) --------------------------------------------
-  app.post("/settlements/:id/confirm", confirmLimit, async (req) => {
+  app.post(
+    "/settlements/:id/confirm",
+    {
+      ...confirmLimit,
+      preHandler: [
+        validateRequest({ params: idParamSchema, body: settlementConfirmPayloadSchema }),
+      ],
+      schema: {
+        tags: ["Settlements"],
+        summary: "Confirm a settlement with a signed transaction",
+        description:
+          "Validates the wallet's signed XDR against the original intent and submits it for on-chain execution. An optional `Idempotency-Key` replays the original response on retry; reusing it with a different body returns 409. Only the settlement's payer may confirm it.",
+        params: openApiIdParams(),
+        body: openApiBody(settlementConfirmPayloadSchema),
+        response: {
+          ...openApiEnvelope("settlement"),
+          ...openApiErrorResponses(400, 401, 403, 404, 409, 429),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
-    const { id } = idParamSchema.parse(req.params);
-    const body = z.object({ signedXdr: z.string().min(1) }).parse(req.body);
+    const { id } = req.params as { id: string };
+    const body = req.body as SettlementConfirmPayload;
 
-    // Required, not optional: this is the request that ends in a payment, and a
-    // wallet or mobile client retrying after a timeout must never be able to
-    // produce a second submission.
-    const idempotencyKey = requireIdempotencyKey(
-      req.headers,
-      "settlement confirmation"
-    );
+    const idempotencyKey = readIdempotencyKey(req.headers);
+
+    // Resolve a replay first, before XDR validation or any database mutation.
+    // A retry with the same key must return the same response even if its new
+    // payload would otherwise fail validation, and a different payload under
+    // the same key must be a conflict rather than a fresh submission.
+    const replay = await readIdempotentResponse<ConfirmResponse>({
+      userId: auth.id,
+      scope: "settlement.confirm",
+      key: idempotencyKey,
+      resourceId: id,
+      payload: body,
+    });
+    if (replay !== undefined) {
+      const replaySettlement = replay.settlement as { groupId?: string } | undefined;
+      const groupId = replaySettlement?.groupId ?? (await prisma.settlement.findUnique({ where: { id }, select: { groupId: true } }))?.groupId;
+      if (groupId) {
+        await audit({
+          userId: auth.id,
+          groupId,
+          action: AuditAction.SETTLEMENT_IDEMPOTENT_REPLAY,
+          entityType: "settlement",
+          entityId: id,
+          metadata: { idempotencyKey, endpoint: "POST /settlements/:id/confirm" },
+        });
+      }
+      return replay;
+    }
 
     // Load the *original* intent and validate the signed envelope against it
     // BEFORE entering the idempotent operation. Two reasons: a validation
@@ -445,7 +544,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
       include: settlementInclude,
     });
     if (!settlementRow) throw Errors.notFound("Settlement not found");
-    await requireMembership(settlementRow.groupId, auth.id);
+    await requireActiveMembership(settlementRow.groupId, auth.id);
     if (settlementRow.fromUserId !== auth.id) {
       throw Errors.forbidden("Only the payer can confirm this settlement");
     }
@@ -453,15 +552,23 @@ export default async function settlementRoutes(app: FastifyInstance) {
     try {
       validateSettlementXdr(body.signedXdr, settlementRow);
     } catch (err) {
+      // `settlementFailureFields` classifies the error onto the same stable
+      // vocabulary (src/services/settlement-failure.ts) persisted settlements
+      // use, and scrubs the detail — never the signed envelope itself.
+      const { failureCategory, failureReason } = settlementFailureFields(err);
       await audit({
+        correlationId: req.id,
         userId: auth.id,
         groupId: settlementRow.groupId,
-        action: "settlement.confirm.validation_failed",
+        action: AuditAction.SETTLEMENT_CONFIRM_VALIDATION_FAILED,
         entityType: "settlement",
         entityId: id,
+        outcome: "failure",
         metadata: {
           // The message is the service's own stable text, never the envelope.
           reason: err instanceof Error ? err.message : "validation failed",
+          errorCategory: failureCategory,
+          failureReason,
         },
       });
       throw err;
@@ -546,12 +653,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
         if (settlement.status === "failed") {
           // A previously-failed settlement can be re-signed and retried. The
           // retry bookkeeping is reset below so the worker picks it up fresh.
-          await auditTx(tx, {
-            userId: auth.id,
+          await logActionTx(tx, {
+        correlationId: req.id,
+            actorId: auth.id,
+            actorPublicKey: auth.stellarPublicKey,
             groupId: settlement.groupId,
-            action: "settlement.confirm.retry",
-            entityType: "settlement",
-            entityId: id,
+            action: AuditAction.SETTLEMENT_CONFIRM_RETRY,
+            resourceType: "settlement",
+            resourceId: id,
             metadata: { previousFailure: settlement.failureReason },
           });
         }
@@ -583,12 +692,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
             newStatus: "submitted",
             source: "api",
           });
-          await auditTx(tx, {
-            userId: auth.id,
+          await logActionTx(tx, {
+        correlationId: req.id,
+            actorId: auth.id,
+            actorPublicKey: auth.stellarPublicKey,
             groupId: settlement.groupId,
-            action: "settlement.confirm",
-            entityType: "settlement",
-            entityId: id,
+            action: AuditAction.SETTLEMENT_CONFIRM,
+            resourceType: "settlement",
+            resourceId: id,
             metadata: { status: "submitted" },
           });
         }
@@ -622,24 +733,45 @@ export default async function settlementRoutes(app: FastifyInstance) {
   // and network latency between a client and this API is exactly the condition
   // that produces an unacknowledged retry.
   app.post(
-    "/api/settlements/execute",
+    "/settlements/execute",
     {
       ...executeLimit,
-      preHandler: app.idempotent({
-        scope: "settlement.execute",
-        required: true,
-      }),
+      preHandler: [
+        app.idempotent({
+          scope: "settlement.execute",
+          required: true,
+        }),
+        validateRequest({ body: settlementExecutePayloadSchema }),
+      ],
+      schema: {
+        tags: ["Settlements"],
+        summary: "Execute a settlement (idempotent submission)",
+        description:
+          "Submits a signed envelope toward Horizon with idempotency enforced at the HTTP layer. `X-Idempotency-Key` is required. Responds 202 when this request accepted the submission and 200 when it was already in flight.",
+        body: openApiBody(settlementExecutePayloadSchema),
+        response: {
+          ...openApiEnvelope("settlement"),
+          202: {
+            type: "object",
+            additionalProperties: true,
+            properties: {
+              settlement: { type: "object", additionalProperties: true },
+            },
+          },
+          ...openApiErrorResponses(400, 401, 403, 404, 409, 429),
+        },
+      },
     },
     async (req, reply) => {
       const auth = requireUser(req);
-      const body = executeBodySchema.parse(req.body);
+      const body = req.body as SettlementExecutePayload;
 
       const settlementRow = await prisma.settlement.findUnique({
         where: { id: body.settlementId },
         include: settlementInclude,
       });
       if (!settlementRow) throw Errors.notFound("Settlement not found");
-      await requireMembership(settlementRow.groupId, auth.id);
+      await requireActiveMembership(settlementRow.groupId, auth.id);
       if (settlementRow.fromUserId !== auth.id) {
         throw Errors.forbidden("Only the payer can execute this settlement");
       }
@@ -652,9 +784,10 @@ export default async function settlementRoutes(app: FastifyInstance) {
         validateSettlementXdr(body.signedXdr, settlementRow);
       } catch (err) {
         await audit({
+        correlationId: req.id,
           userId: auth.id,
           groupId: settlementRow.groupId,
-          action: "settlement.execute.validation_failed",
+          action: AuditAction.SETTLEMENT_EXECUTE_VALIDATION_FAILED,
           entityType: "settlement",
           entityId: settlementRow.id,
           outcome: "failure",
@@ -710,12 +843,14 @@ export default async function settlementRoutes(app: FastifyInstance) {
             newStatus: "submitted",
             source: "api",
           });
-          await auditTx(tx, {
-            userId: auth.id,
+          await logActionTx(tx, {
+        correlationId: req.id,
+            actorId: auth.id,
+            actorPublicKey: auth.stellarPublicKey,
             groupId: settlement.groupId,
-            action: "settlement.execute",
-            entityType: "settlement",
-            entityId: settlement.id,
+            action: AuditAction.SETTLEMENT_EXECUTE,
+            resourceType: "settlement",
+            resourceId: settlement.id,
             metadata: { status: "submitted" },
           });
         }
@@ -747,15 +882,45 @@ export default async function settlementRoutes(app: FastifyInstance) {
   // expense response.
   //
   // Access: any member of the settlement's group may read it, enforced through
-  // the same `requireMembership` helper every mutating route uses — there is no
-  // second authorization path here. A settlement that does not exist is a 404;
-  // one the caller may not inspect is a 403. That distinction is deliberate
-  // (clients need to tell "gone" from "not yours") and leaks only the existence
-  // of an opaque identifier, never any amount, party, group, or on-chain detail.
+  // the same `requireMembership` helper the mutating routes build on
+  // (`requireActiveMembership`) — there is no second authorization path here,
+  // only the read's deliberate lack of the archived-group refusal. A settlement
+  // that does not exist is a 404; one the caller may not inspect is a 403. That
+  // distinction is deliberate (clients need to tell "gone" from "not yours") and
+  // leaks only the existence of an opaque identifier, never any amount, party,
+  // group, or on-chain detail.
   //
   // The response never includes a signed or unsigned XDR, a token, provider
   // credentials, or upstream error text — see src/services/settlement-status.ts.
-  app.get("/settlements/:id/status", async (req) => {
+  app.get(
+    "/settlements/:id/status",
+    {
+      schema: {
+        tags: ["Settlements"],
+        summary: "Get a settlement's status",
+        description:
+          "Returns the public, safe-to-expose status of a settlement (by cuid or short code), optionally refreshing against Horizon. Any member of the settlement's group may read it. Never returns an XDR, token, or provider error text.",
+        params: openApiIdParams(),
+        response: {
+          ...openApiResponse(
+            {
+              settlement: { type: "object", additionalProperties: true },
+              status: { type: "string" },
+              terminal: { type: "boolean" },
+              onChain: { type: "object", additionalProperties: true, nullable: true },
+              failure: { type: "object", additionalProperties: true, nullable: true },
+              expiresAt: { type: "string", nullable: true, format: "date-time" },
+              expiresInSeconds: { type: "number", nullable: true },
+              createdAt: { type: "string", format: "date-time" },
+              updatedAt: { type: "string", format: "date-time" },
+              checkedAt: { type: "string", format: "date-time" },
+            }
+          ),
+          ...openApiErrorResponses(400, 401, 403, 404),
+        },
+      },
+    },
+    async (req) => {
     const auth = requireUser(req);
     const { id } = settlementIdParamSchema.parse(req.params);
     const { refresh } = settlementStatusQuerySchema.parse(req.query ?? {});
@@ -819,10 +984,12 @@ export default async function settlementRoutes(app: FastifyInstance) {
   app.get(
     "/groups/:id/settlements",
     {
+      preHandler: requireGroupRole("member", { param: "id" }),
       schema: {
         tags: ["Settlements"],
         summary: "List settlements for a group",
-        description: "Returns paginated settlements scoped to the caller's group membership, ordered deterministically by creation timestamp and ID.",
+        description:
+          "Returns a paginated, filterable list of the group's settlements, ordered deterministically by creation timestamp and ID. Filter by public status, asset, and an inclusive date range; pass `includeTotal=true` for a count of the filtered set.",
         params: openApiIdParams(),
         response: {
           200: {
@@ -836,25 +1003,23 @@ export default async function settlementRoutes(app: FastifyInstance) {
               meta: { type: "object", additionalProperties: true },
             },
           },
+          ...openApiErrorResponses(400, 401, 403),
         },
       },
     },
     async (req) => {
-    const auth = requireUser(req);
     const { id: groupId } = idParamSchema.parse(req.params);
-    const { cursor, limit, order } = paginationQuerySchema.parse(req.query ?? {});
-    await requireMembership(groupId, auth.id);
+    // Membership was checked by the route guard before any row is read, and
+    // the `groupId` filter the service applies is what scopes the page —
+    // never the cursor. See src/services/settlement-history.ts.
+    const query = settlementListQuerySchema.parse(req.query ?? {});
 
-    const position = requireCursor(cursor);
+    const { items, meta } = await listGroupSettlements(
+      groupId,
+      query,
+      settlementInclude
+    );
 
-    const settlements = await prisma.settlement.findMany({
-      where: { groupId, ...cursorFilter(position, order) },
-      include: settlementInclude,
-      orderBy: cursorOrderBy(order),
-      take: takeForPage(limit),
-    });
-
-    const { items, meta } = buildPage(settlements, limit, order);
     return { settlements: items.map(serializeSettlement), meta };
   });
 
@@ -862,6 +1027,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
   app.get(
     "/groups/:id/settlement/preview",
     {
+      preHandler: requireGroupRole("member", { param: "id" }),
       schema: {
         tags: ["Settlements"],
         summary: "Preview group settlement suggestions",
@@ -878,27 +1044,54 @@ export default async function settlementRoutes(app: FastifyInstance) {
                 type: "array",
                 items: { type: "object", additionalProperties: true },
               },
+              assets: {
+                type: "array",
+                items: { type: "object", additionalProperties: true },
+              },
             },
           },
+          ...openApiErrorResponses(400, 401, 403),
         },
       },
     },
     async (req) => {
-    const auth = requireUser(req);
     const { id: groupId } = idParamSchema.parse(req.params);
-    await requireMembership(groupId, auth.id);
-    const { balances } = await loadGroupBalancesWithSuggestions(groupId);
     const asset = await groupPrimaryAsset(groupId);
-    const suggestions = calculateSimplifiedDebts(
-      balances.map((balance) => ({ userId: balance.userId, net: balance.net }))
+    const byAsset = await loadGroupBalancesWithSuggestionsByAsset(groupId);
+
+    // Top level stays the primary asset's operations for backward
+    // compatibility. `assets` carries every asset the group holds, each with
+    // its own net balances and minimal settle-up transfers — an XLM operation
+    // can never settle a USDC debt.
+    const primary = byAsset.find(
+      (a) =>
+        balanceAssetKey(a.assetCode, a.assetIssuer) ===
+        balanceAssetKey(asset.assetCode, asset.assetIssuer)
     );
+    const withAsset = (
+      assetCode: string,
+      assetIssuer: string | null,
+      suggestions: Suggestion[]
+    ) =>
+      suggestions.map((suggestion) => ({
+        ...suggestion,
+        assetCode,
+        assetIssuer,
+      }));
+
     return {
       assetCode: asset.assetCode,
       assetIssuer: asset.assetIssuer,
-      operations: suggestions.map((suggestion) => ({
-        ...suggestion,
-        assetCode: asset.assetCode,
-        assetIssuer: asset.assetIssuer,
+      operations: withAsset(
+        asset.assetCode,
+        asset.assetIssuer,
+        primary?.suggestions ?? []
+      ),
+      assets: byAsset.map((a) => ({
+        assetCode: a.assetCode,
+        assetIssuer: a.assetIssuer,
+        balances: a.balances,
+        operations: withAsset(a.assetCode, a.assetIssuer, a.suggestions),
       })),
     };
   });
@@ -906,6 +1099,7 @@ export default async function settlementRoutes(app: FastifyInstance) {
   app.get(
     "/groups/:id/balances",
     {
+      preHandler: requireGroupRole("member", { param: "id" }),
       schema: {
         tags: ["Settlements"],
         summary: "Get group member balances and settlement suggestions",
@@ -924,48 +1118,86 @@ export default async function settlementRoutes(app: FastifyInstance) {
                 type: "array",
                 items: { type: "object", additionalProperties: true },
               },
+              assets: {
+                type: "array",
+                items: { type: "object", additionalProperties: true },
+              },
             },
           },
+          ...openApiErrorResponses(400, 401, 403),
         },
       },
     },
     async (req) => {
-    const auth = requireUser(req);
     const { id: groupId } = idParamSchema.parse(req.params);
-    await requireMembership(groupId, auth.id);
 
-    const { balances, suggestions } = await loadGroupBalancesWithSuggestions(groupId);
+    const asset = await groupPrimaryAsset(groupId);
+    const byAsset = await loadGroupBalancesWithSuggestionsByAsset(groupId);
 
     const userIds = new Set<string>();
-    balances.forEach((b) => userIds.add(b.userId));
-    suggestions.forEach((s) => {
-      userIds.add(s.fromUserId);
-      userIds.add(s.toUserId);
+    byAsset.forEach((a) => {
+      a.balances.forEach((b) => userIds.add(b.userId));
+      a.suggestions.forEach((s) => {
+        userIds.add(s.fromUserId);
+        userIds.add(s.toUserId);
+      });
     });
     const users = await prisma.user.findMany({
       where: { id: { in: [...userIds] } },
     });
     const userMap = new Map(users.map((u) => [u.id, u]));
 
-    const asset = await groupPrimaryAsset(groupId);
-
-    return {
-      balances: balances
+    const serializeBalances = (
+      assetCode: string,
+      balances: { userId: string; net: string }[]
+    ) =>
+      balances
         .filter((b) => userMap.has(b.userId))
         .map((b) => ({
           userId: b.userId,
           user: serializeUserSafe(userMap.get(b.userId)),
           net: b.net,
-          assetCode: asset.assetCode,
-        })),
-      suggestions: suggestions.map((s) => ({
+          assetCode,
+        }));
+    const serializeSuggestions = (
+      assetCode: string,
+      assetIssuer: string | null,
+      suggestions: Suggestion[]
+    ) =>
+      suggestions.map((s) => ({
         fromUserId: s.fromUserId,
         from: serializeUserSafe(userMap.get(s.fromUserId)),
         toUserId: s.toUserId,
         to: serializeUserSafe(userMap.get(s.toUserId)),
         amount: s.amount,
-        assetCode: asset.assetCode,
-        assetIssuer: asset.assetIssuer,
+        assetCode,
+        assetIssuer,
+      }));
+
+    const primary = byAsset.find(
+      (a) =>
+        balanceAssetKey(a.assetCode, a.assetIssuer) ===
+        balanceAssetKey(asset.assetCode, asset.assetIssuer)
+    );
+
+    return {
+      // Top level is the primary asset for backward compatibility; `assets`
+      // carries the full per-asset picture.
+      balances: serializeBalances(asset.assetCode, primary?.balances ?? []),
+      suggestions: serializeSuggestions(
+        asset.assetCode,
+        asset.assetIssuer,
+        primary?.suggestions ?? []
+      ),
+      assets: byAsset.map((a) => ({
+        assetCode: a.assetCode,
+        assetIssuer: a.assetIssuer,
+        balances: serializeBalances(a.assetCode, a.balances),
+        suggestions: serializeSuggestions(
+          a.assetCode,
+          a.assetIssuer,
+          a.suggestions
+        ),
       })),
     };
   });
@@ -977,36 +1209,56 @@ export default async function settlementRoutes(app: FastifyInstance) {
   // using that identical total order, so the merged page obeys the shared
   // pagination contract: a cursor from any page resumes exactly where the last
   // one stopped, whichever table the boundary row came from.
-  app.get("/groups/:id/ledger", async (req) => {
-    const auth = requireUser(req);
+  app.get(
+    "/groups/:id/ledger",
+    { preHandler: requireGroupRole("member", { param: "id" }) },
+    async (req) => {
     const { id: groupId } = idParamSchema.parse(req.params);
-    const { cursor, limit, order } = paginationQuerySchema.parse(req.query ?? {});
-    await requireMembership(groupId, auth.id);
+    const query = ledgerQuerySchema.parse(req.query ?? {});
+    const { cursor, limit, order } = query;
+    assertValidLedgerRange(query.startDate, query.endDate);
 
     const position = requireCursor(cursor);
-    const where = { groupId, ...cursorFilter(position, order) };
+    // The date bound is pushed into each table's query rather than applied to
+    // the merged page: each table is read with its own `limit + 1` window, so
+    // filtering after the merge would shrink pages and make `hasMore`
+    // describe the unfiltered scan. See src/services/ledger.ts.
+    const where = {
+      groupId,
+      ...ledgerDateFilter(query),
+      ...cursorFilter(position, order),
+    };
     const orderBy = cursorOrderBy(order);
     const take = takeForPage(limit);
 
+    // A `type` filter selects which tables are read at all, so a request for
+    // one kind issues one query instead of three. An unasked-for kind
+    // resolves to an empty array without touching the database.
     const [expenses, settlements, treasuryTxs] = await Promise.all([
-      prisma.expense.findMany({
-        where,
-        include: { payer: true, shares: { include: { user: true } } },
-        orderBy,
-        take,
-      }),
-      prisma.settlement.findMany({
-        where,
-        include: settlementInclude,
-        orderBy,
-        take,
-      }),
-      prisma.treasuryTransaction.findMany({
-        where,
-        include: { user: true },
-        orderBy,
-        take,
-      }),
+      includesLedgerType(query, "expense")
+        ? prisma.expense.findMany({
+            where,
+            include: { payer: true, shares: { include: { user: true } } },
+            orderBy,
+            take,
+          })
+        : [],
+      includesLedgerType(query, "settlement")
+        ? prisma.settlement.findMany({
+            where,
+            include: settlementInclude,
+            orderBy,
+            take,
+          })
+        : [],
+      includesLedgerType(query, "treasury")
+        ? prisma.treasuryTransaction.findMany({
+            where,
+            include: { user: true },
+            orderBy,
+            take,
+          })
+        : [],
     ]);
 
     const direction = order === "desc" ? -1 : 1;
@@ -1065,12 +1317,19 @@ async function buildSettlementXdr(params: {
   memoCode: string;
   validitySeconds: number;
 }): Promise<string> {
+  // Last gate before an unsigned transaction exists (#644): both public keys
+  // are validated as ed25519 StrKeys, the asset must be supported on this
+  // network, the amount must be representable in stroops, and the memo code and
+  // validity window must be in range. A malformed intent fails here — before
+  // the Horizon account load below and before any XDR is built.
+  const intent = settlementIntentSchema.parse(params);
+
   // One account load serves both the preflight and the sequence number the
   // envelope is built on, so the balance check and the transaction describe the
   // same observation of the account rather than two Horizon reads apart.
   let account;
   try {
-    account = await stellar.loadAccount(params.fromPublicKey);
+    account = await stellar.loadAccount(intent.fromPublicKey);
   } catch {
     throw Errors.upstream(
       "Could not reach the Stellar network to check your balance. Try again shortly."
@@ -1083,24 +1342,24 @@ async function buildSettlementXdr(params: {
   // worker's submission errors are still handled.
   assertPreflightResult(
     evaluatePreflight(account, {
-      sourcePublicKey: params.fromPublicKey,
-      assetCode: params.assetCode,
-      assetIssuer: params.assetIssuer,
-      amount: params.amount,
+      sourcePublicKey: intent.fromPublicKey,
+      assetCode: intent.assetCode,
+      assetIssuer: intent.assetIssuer ?? null,
+      amount: intent.amount,
     })
   );
 
   return stellar.buildPayment({
-    sourcePublicKey: params.fromPublicKey,
+    sourcePublicKey: intent.fromPublicKey,
     sourceSequence: account.sequence,
-    destination: params.toPublicKey,
-    asset: { code: params.assetCode, issuer: params.assetIssuer },
-    amount: params.amount,
-    memoCode: params.memoCode,
+    destination: intent.toPublicKey,
+    asset: { code: intent.assetCode, issuer: intent.assetIssuer ?? null },
+    amount: intent.amount,
+    memoCode: intent.memoCode,
     // The envelope's own maxTime and the persisted expiresAt describe the same
     // deadline, so a wallet cannot return something valid longer than the
     // intent it was issued for.
-    validitySeconds: params.validitySeconds,
+    validitySeconds: intent.validitySeconds,
   });
 }
 

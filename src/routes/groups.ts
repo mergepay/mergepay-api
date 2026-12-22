@@ -35,6 +35,8 @@ import {
   recalculateGroupBalanceBodySchema,
   type RecalculateGroupBalanceQuery,
   type RecalculateGroupBalanceBody,
+  type MemberRoleInput,
+  type ChangeMemberRoleInput,
 } from "../schemas/groups";
 import {
   groupPrimaryAsset,
@@ -831,7 +833,15 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
   app.patch(
     "/groups/:id/members/:memberId",
     {
-      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      // Standardized on the shared `validateRequest` hook (issue #1177) so
+      // every group member management route validates params/body through
+      // the same centralized Zod schemas and preHandler wiring, instead of
+      // parsing ad hoc inside the handler. `groupAccessPlugin` reorders this
+      // hook to run after the admin guard regardless of array position.
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupMemberParamsSchema, body: memberRoleSchema }),
+      ],
       schema: {
         tags: ["Groups"],
         summary: "Update a group member's role",
@@ -861,8 +871,8 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id, memberId } = groupMemberParamsSchema.parse(req.params);
-    const body = memberRoleSchema.parse(req.body);
+    const { id, memberId } = req.params as { id: string; memberId: string };
+    const body = req.body as MemberRoleInput;
     const updated = await prisma.$transaction(async (tx) => {
       await requireAdmin(id, auth.id, tx);
       const member = await tx.groupMember.findUnique({
@@ -945,7 +955,9 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id, memberId } = groupMemberParamsSchema.parse(req.params);
+    // Already validated and written back by the `validateRequest` preHandler
+    // above — re-parsing here would just repeat the same Zod check.
+    const { id, memberId } = req.params as { id: string; memberId: string };
 
     await removeGroupMember({
       actorUserId: auth.id,
@@ -970,7 +982,13 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
   app.post(
     "/groups/:id/members/role",
     {
-      preHandler: requireGroupAdmin({ param: "id", active: true }),
+      // See the matching note on the PATCH alias above (issue #1177): the
+      // same centralized Zod schemas now validate through `validateRequest`
+      // instead of being parsed again inside the handler.
+      preHandler: [
+        requireGroupAdmin({ param: "id", active: true }),
+        validateRequest({ params: groupParamsSchema, body: changeMemberRoleSchema }),
+      ],
       schema: {
         tags: ["Groups"],
         summary: "Change a member's role",
@@ -993,8 +1011,8 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     },
     async (req) => {
     const auth = requireUser(req);
-    const { id } = groupParamsSchema.parse(req.params);
-    const body = changeMemberRoleSchema.parse(req.body);
+    const { id } = req.params as { id: string };
+    const body = req.body as ChangeMemberRoleInput;
 
     const updated = await prisma.$transaction(async (tx) => {
       // Authorization is re-checked inside the transaction so a concurrent

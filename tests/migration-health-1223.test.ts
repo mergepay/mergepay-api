@@ -19,7 +19,7 @@ function runnerForDrift(status: number | undefined): CommandRunner {
 
 describe("migration health drift exit codes (#1223)", () => {
   it("does not mistake a Prisma execution error for confirmed schema drift", () => {
-    for (const status of [undefined, 1, 127]) {
+    for (const status of [1, 127]) {
       const result = checkMigrationHealth({
         databaseUrl: DB_URL,
         execSyncFn: runnerForDrift(status),

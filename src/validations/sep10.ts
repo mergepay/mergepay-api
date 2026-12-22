@@ -23,7 +23,9 @@ export const sep10VerifyRequestSchema = z.object({
   transaction: z
     .string()
     .min(1, "Transaction envelope is required")
-    .max(50000, "Transaction envelope exceeds maximum size"),
+    .max(50000, "Transaction envelope exceeds maximum size")
+    .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "Transaction must be valid base64 XDR")
+    .refine((value) => value.length > 0 && Buffer.from(value, "base64").length >= 32, "Transaction XDR is too short"),
   clientDomain: z
     .string()
     .min(1, "Client domain cannot be empty when provided")
@@ -33,6 +35,6 @@ export const sep10VerifyRequestSchema = z.object({
       "Client domain must be a valid domain name"
     )
     .optional(),
-});
+}).strict();
 
 export type Sep10VerifyRequest = z.infer<typeof sep10VerifyRequestSchema>;

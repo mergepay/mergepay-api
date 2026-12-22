@@ -163,6 +163,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     {
       preHandler: [app.authenticate, sep24WithdrawValidationMiddleware],
       ...initLimit,
+      bodyLimit: SEP24_INIT_BODY_LIMIT_BYTES,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 withdrawal flow with Zod validation",

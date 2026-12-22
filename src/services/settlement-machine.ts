@@ -199,7 +199,7 @@ export async function applySettlementTransition(params: ApplySettlementTransitio
         retryCount: settlement.retryCount,
         assetCode: settlement.assetCode,
         assetIssuer: settlement.assetIssuer,
-        amount: settlement.amount.toString(),
+        amount: settlement.amount?.toString() ?? null,
         ...(failureCategory ? { failureCategory } : {}),
         ...(failureReason ? { failureReason } : {}),
       },

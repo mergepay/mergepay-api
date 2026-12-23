@@ -7,6 +7,7 @@ import {
 } from "../../src/utils/retry";
 import { expenseListQuerySchema } from "../../src/services/expenses";
 import { AuditAction } from "../../src/services/audit-actions";
+import { sep24DepositInitiationSchema } from "../../src/schemas/sep24";
 
 describe("Horizon retry policy (#1269)", () => {
   it("retries transient status codes and fails fast on 4xx client errors", async () => {
@@ -66,5 +67,17 @@ describe("member management audit vocabulary (#1270)", () => {
   it("uses the canonical group member audit actions", () => {
     expect(AuditAction.GROUP_MEMBER_REMOVE).toBe("group.member_remove");
     expect(AuditAction.GROUP_MEMBER_ROLE_CHANGE).toBe("group.member_role_change");
+  });
+});
+
+describe("SEP-24 deposit request validation and audit action (#1271)", () => {
+  it("accepts valid deposit payloads and rejects invalid ones", () => {
+    expect(sep24DepositInitiationSchema.safeParse({ assetCode: "USDC" }).success).toBe(true);
+    expect(sep24DepositInitiationSchema.safeParse({ assetCode: "USDC", amount: "-1" }).success).toBe(false);
+    expect(sep24DepositInitiationSchema.safeParse({ assetCode: "USDC", unexpected: true }).success).toBe(false);
+  });
+
+  it("uses the canonical deposit audit action", () => {
+    expect(AuditAction.ANCHOR_DEPOSIT_STARTED).toBe("anchor.deposit.started");
   });
 });

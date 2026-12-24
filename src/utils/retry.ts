@@ -153,6 +153,27 @@ function extractHttpStatus(error: unknown): number | null {
   return null;
 }
 
+/** Read a Horizon `Retry-After` header (seconds or HTTP-date) when present. */
+export function extractRetryAfterMs(error: unknown, now: number = Date.now()): number | null {
+  if (!error || typeof error !== "object") return null;
+  const e = error as {
+    response?: { headers?: Record<string, unknown> };
+    headers?: Record<string, unknown>;
+    cause?: unknown;
+  };
+  const headers = e.response?.headers ?? e.headers;
+  const raw = headers?.["retry-after"] ?? headers?.["Retry-After"];
+  if (raw === undefined || raw === null) {
+    return e.cause ? extractRetryAfterMs(e.cause, now) : null;
+  }
+  const value = String(raw).trim();
+  if (/^\d+(?:\.\d+)?$/.test(value)) {
+    return Math.max(0, Math.round(Number(value) * 1000));
+  }
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(0, date - now);
+}
+
 /**
  * Determine if an error encountered during a Horizon RPC call or ledger query
  * is transient (and therefore safe and suitable to retry).
@@ -294,11 +315,13 @@ export async function retryWithBackoff<T>(
         throw error;
       }
 
-      const delayMs = calculateBackoffDelay(
+      const backoffMs = calculateBackoffDelay(
         attempt + 1,
         { initialDelayMs, maxDelayMs, backoffFactor, jitter, jitterRatio },
         random
       );
+      const retryAfterMs = extractRetryAfterMs(error);
+      const delayMs = retryAfterMs === null ? backoffMs : Math.min(Math.max(retryAfterMs, backoffMs), maxDelayMs);
 
       onRetry?.(error, attempt, delayMs);
 

@@ -8,13 +8,13 @@ import { isTransientHorizonError, retryWithBackoff } from "../src/utils/retry";
 import { suggestSettlements } from "../src/services/settlement";
 
 describe("SEP-24 session status validation (#1059)", () => {
-  it("accepts canonical session identifiers", () => {
-    expect(validateSep24DepositParams({ sessionId: "session_1" })).toMatchObject({ sessionId: "session_1" });
-    expect(validateSep24WithdrawParams({ sessionId: "session_1" })).toMatchObject({ sessionId: "session_1" });
+  it("accepts canonical SEP-24 wire params", () => {
+    expect(validateSep24DepositParams({ assetCode: "USDC" })).toMatchObject({ assetCode: "USDC" });
+    expect(validateSep24WithdrawParams({ asset_code: "USDC" })).toBeTruthy();
   });
 
-  it("rejects malformed identifiers", () => {
-    expect(() => validateSep24DepositParams({ sessionId: "" })).toThrow();
+  it("rejects unknown keys", () => {
+    expect(() => validateSep24DepositParams({ sessionId: "session_1" })).toThrow();
     expect(() => validateSep24WithdrawParams({ sessionId: "../escape" })).toThrow();
   });
 });

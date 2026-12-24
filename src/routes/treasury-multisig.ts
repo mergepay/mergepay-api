@@ -202,6 +202,7 @@ export default async function treasuryMultisigRoutes(app: FastifyInstance) {
         userId: auth.id,
         actorPublicKey: auth.stellarPublicKey,
         reason: body.reason ?? null,
+        correlationId: req.id,
       });
 
       const proposal = await prisma.treasuryTxProposal.findUnique({

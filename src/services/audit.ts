@@ -6,6 +6,13 @@ import {
   sanitizeAuditMetadata,
 } from "../lib/audit-logger";
 import { isRecord, serializeAuditMetadata } from "../schemas/json-metadata";
+export {
+  MULTISIG_PROPOSAL_AUDIT_ACTIONS,
+  assertMultisigAuditRecord,
+  findSensitiveMultisigLeak,
+  type MultisigAuditExpectations,
+  type PersistedAuditRecordShape,
+} from "./audit-multisig-assertions";
 
 /**
  * Console/file telemetry for the durable audit trail — Issues #367 and #131,

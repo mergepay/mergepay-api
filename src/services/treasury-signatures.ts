@@ -69,7 +69,7 @@ import {
   assertTreasuryEnvelopePolicy,
   parseTreasuryXdr,
 } from "./treasury-stellar";
-import { auditMultisigActionTx, logActionTx } from "./audit";
+import { auditMultisigActionTx } from "./audit";
 import { verifyTreasuryProposalSignature } from "./treasury-signature-verification";
 import { verifyMultisigSignatures } from "./treasury-multisig-verification";
 import { AuditAction } from "./audit-actions";
@@ -271,6 +271,7 @@ export const treasurySignaturesService = {
     userId: string;
     actorPublicKey?: string | null;
     reason?: string | null;
+    correlationId?: string | null;
   }) {
     return prisma.$transaction(async (db) => {
       const proposal = await db.treasuryTxProposal.findUnique({
@@ -315,13 +316,14 @@ export const treasurySignaturesService = {
           failureReason: reason,
         },
       });
-      await logActionTx(db, {
-        actorId: args.userId,
+      await auditMultisigActionTx(db, {
+        userId: args.userId,
         actorPublicKey: args.actorPublicKey ?? null,
         groupId: proposal.groupId,
+        proposalId: proposal.id,
+        entityType: "treasury_tx_proposal",
+        correlationId: args.correlationId ?? null,
         action: AuditAction.TREASURY_TX_PROPOSAL_REJECTED,
-        resourceType: "treasury_tx_proposal",
-        resourceId: proposal.id,
         outcome: "success",
         metadata: {
           txHash: proposal.txHash,
@@ -532,6 +534,9 @@ export const treasurySignaturesService = {
               // The transaction this signature contributes weight to.
               txHash: proposal.txHash,
               weight: sig.weight,
+              requiredWeight: account.thresholds.high,
+              previousStatus: proposal.status,
+              status: STATUS.pendingSignatures,
             },
           });
         }

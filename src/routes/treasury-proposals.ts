@@ -219,6 +219,7 @@ export default async function treasuryProposalRoutes(app: FastifyInstance) {
         userId: auth.id,
         actorPublicKey: auth.stellarPublicKey,
         reason: body.reason ?? null,
+        correlationId: req.id,
       });
 
       return { proposal: serializeTreasuryProposal(proposal) };

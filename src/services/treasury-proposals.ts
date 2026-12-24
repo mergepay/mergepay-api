@@ -480,14 +480,12 @@ export const treasuryProposalsService = {
 
         // Map member public keys to their user IDs for approval record creation.
         const memberUserIds = new Map<string, string>();
-        const currentMemberKeys = new Set<string>();
         const members = await tx.groupMember.findMany({
           where: { groupId: args.groupId },
           select: { userId: true, user: { select: { stellarPublicKey: true } } },
         });
         for (const m of members) {
           memberUserIds.set(m.user.stellarPublicKey, m.userId);
-          currentMemberKeys.add(m.user.stellarPublicKey);
         }
 
         // Verify each signature corresponds to a group member's public key.
@@ -524,13 +522,6 @@ export const treasuryProposalsService = {
             // Skip signatures from non-group members silently.
             continue;
           }
-          if (!currentMemberKeys.has(matched)) {
-            throw Errors.badRequest(
-              "unauthorized_signer",
-              "Transaction contains a signature from a non-member or removed member"
-            );
-          }
-
           // Check if this member has already approved this proposal.
           const memberUserId = memberUserIds.get(matched);
           if (memberUserId && approvedUserIds.has(memberUserId)) {

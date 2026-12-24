@@ -4,7 +4,7 @@ import {
   extractRetryAfterMs,
   isTransientHorizonError,
   retryWithBackoff,
-} from "../../src/utils/retry";
+} from "../src/utils/retry";
 import { expenseListQuerySchema } from "../../src/services/expenses";
 import { AuditAction } from "../../src/services/audit-actions";
 import { sep24DepositInitiationSchema } from "../../src/schemas/sep24";

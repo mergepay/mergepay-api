@@ -29,7 +29,7 @@
  */
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../db";
-import { auditTx } from "./audit";
+import { logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
 import { Errors } from "../errors";
 import {
@@ -258,15 +258,12 @@ export async function applyAnchorSessionTransition(params: {
       },
     });
 
-    await auditTx(tx, {
-      userId: session.userId,
-      // Only "user" means the owner performed it. A `poll` is the background
-      // worker asking the anchor, and a `webhook` is the anchor reporting back;
-      // in both cases the owner is who the session belongs to, not the actor.
+    await logActionTx(tx, {
+      actorId: session.userId,
       actorType: source === "user" ? "user" : source === "poll" ? "worker" : "system",
       action: auditAction ?? AuditAction.ANCHOR_SESSION_STATUS_CHANGED,
-      entityType: "anchor_session",
-      entityId: sessionId,
+      resourceType: "anchor_session",
+      resourceId: sessionId,
       ...(actorPublicKey ? { actorPublicKey } : {}),
       correlationId: correlationId ?? (source === "poll" ? `job_anchor_${sessionId}` : null),
       metadata: {

@@ -36,6 +36,7 @@ export {
   sep24SessionQuerySchema,
   sep24StellarTransactionHashSchema,
   parseSep24TransactionHistoryQuery,
+  parseSep24TransactionStatusQuery,
   sep24TransactionHistoryQuerySchema,
   sep24TransactionQuerySchema,
   sep24TransactionStatusQuerySchema,
@@ -63,9 +64,11 @@ export {
 import { z } from "zod";
 import { validateRequest } from "../middleware/validate-request";
 import {
+  anchorSessionListQuerySchema,
   sep24AccountSchema,
   sep24AmountSchema,
   sep24AssetCodeShapeSchema,
+  sep24CompleteRequestSchema,
   sep24DepositRequestSchema,
   sep24WithdrawRequestSchema,
   sep24InitQuerySchema,
@@ -74,9 +77,12 @@ import {
   sep24MemoTypeSchema,
   sep24MemoValueMessage,
   sep24NoParamsSchema,
+  sep24SessionParamsSchema,
+  sep24SessionQuerySchema,
   sep24StellarTransactionHashSchema,
   sep24TransactionHistoryQuerySchema,
   sep24TransactionStatusQuerySchema,
+  sep24WithdrawalParamsSchema,
 } from "../validations/sep24";
 
 /**
@@ -164,6 +170,27 @@ export const sep24TransactionHistoryValidationMiddleware = validateRequest({
 export const sep24TransactionStatusValidationMiddleware = validateRequest({
   params: sep24NoParamsSchema,
   query: sep24TransactionStatusQuerySchema,
+});
+
+export const sep24SessionStatusValidationMiddleware = validateRequest({
+  params: sep24SessionParamsSchema,
+  query: sep24SessionQuerySchema,
+});
+
+export const sep24SessionListValidationMiddleware = validateRequest({
+  params: sep24NoParamsSchema,
+  query: anchorSessionListQuerySchema,
+});
+
+export const sep24SessionCompleteValidationMiddleware = validateRequest({
+  params: sep24SessionParamsSchema,
+  query: sep24SessionQuerySchema,
+  body: sep24CompleteRequestSchema,
+});
+
+export const sep24WithdrawalStatusValidationMiddleware = validateRequest({
+  params: sep24WithdrawalParamsSchema,
+  query: sep24SessionQuerySchema,
 });
 
 /**

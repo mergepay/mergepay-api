@@ -407,8 +407,8 @@ export default async function sep24Routes(app: FastifyInstance) {
         summary: "Process SEP-24 anchor callback",
         description:
           "Accepts and processes SEP-24 transaction status callbacks signed with the anchor SEP-10 JWT token.",
-        querystring: openApiBody(sep24CallbackQuerySchema),
-        body: openApiBody(sep24CallbackSchema),
+        querystring: openApiBody(sep24CallbackQuerySchema, { enforce: false }),
+        body: openApiBody(sep24CallbackSchema, { enforce: false }),
         response: {
           200: {
             type: "object",

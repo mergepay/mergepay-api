@@ -50,6 +50,10 @@ import { audit, logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
 import { anchorService, mapAnchorStatus } from "./anchor";
 import { applyAnchorSessionTransition } from "./anchor-status";
+import {
+  applyWithdrawalTransition,
+  mapAnchorStatusToWithdrawalStatus,
+} from "./withdrawal-status";
 import { validateAsset } from "./assets";
 import {
   accountPublicKeys,
@@ -275,9 +279,26 @@ export async function applySep24Callback(
     select: { id: true, status: true, kind: true, userId: true },
   });
 
+  const correlationId = `job_sep24_webhook_${callback.externalTransactionId}`;
+  const withdrawal = await prisma.withdrawal?.findUnique?.({
+    where: { anchorTxId: callback.externalTransactionId },
+  });
+  if (withdrawal) {
+    const wKeys = await accountPublicKeys([withdrawal.userId]);
+    await applyWithdrawalTransition({
+      withdrawalId: withdrawal.id,
+      nextStatus: mapAnchorStatusToWithdrawalStatus(mapAnchorStatus(callback.rawStatus)),
+      source: "webhook",
+      correlationId,
+      auditAction: sep24LifecycleAction("withdrawal", callback.rawStatus),
+      auditMetadata: sep24CallbackAuditMetadata(callback),
+      actorPublicKey: wKeys.get(withdrawal.userId),
+    });
+  }
+
   if (sessions.length === 0) {
     await audit({
-      correlationId: `job_sep24_webhook_${callback.externalTransactionId}`,
+      correlationId,
       action: AuditAction.SEP24_WEBHOOK_UNMATCHED,
       entityType: "anchor_session",
       entityId: callback.externalTransactionId,
@@ -296,6 +317,7 @@ export async function applySep24Callback(
       sessionId: session.id,
       nextStatus: status,
       source: "webhook",
+      correlationId,
       rawStatus: callback.rawStatus,
       extraData: buildExtraData(callback),
       reason: sanitizeStatusReason(callback.message),
@@ -349,6 +371,7 @@ export interface TrackSep24StatusOptions {
   rawStatus?: string;
   message?: string | null;
   source?: "user" | "webhook" | "poll";
+  correlationId?: string | null;
 }
 
 /** Result of tracking an external SEP-24 transaction status (#877). */
@@ -420,11 +443,11 @@ export async function trackSep24TransactionStatus(
     const session = options.sessionId
       ? await prisma.anchorSession.findUnique({
           where: { id: options.sessionId },
-          select: { id: true, status: true, externalTransactionId: true, userId: true },
+          select: { id: true, status: true, kind: true, externalTransactionId: true, userId: true },
         })
       : await prisma.anchorSession.findFirst({
           where: { externalTransactionId },
-          select: { id: true, status: true, externalTransactionId: true, userId: true },
+          select: { id: true, status: true, kind: true, externalTransactionId: true, userId: true },
         });
 
     if (!session) {
@@ -444,10 +467,11 @@ export async function trackSep24TransactionStatus(
       sessionId: session.id,
       nextStatus: normalizedStatus,
       source,
+      correlationId: options.correlationId ?? `job_sep24_track_${externalTransactionId}`,
       rawStatus: effectiveRawStatus,
       reason: sanitizeStatusReason(effectiveMessage),
       extraData: effectiveMessage ? { failureReason: sanitizeStatusReason(effectiveMessage) } : undefined,
-      auditAction: sep24LifecycleAction(anchorKind, normalizedStatus),
+      auditAction: sep24LifecycleAction(anchorKind ?? session.kind, normalizedStatus),
       auditMetadata,
       actorPublicKey: publicKeys.get(session.userId),
     });

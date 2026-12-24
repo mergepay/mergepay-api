@@ -43,6 +43,10 @@ import { createLogger } from "../lib/logger";
 import { sep24CallbackSchema, type Sep24Callback } from "../schemas/sep24";
 import { anchorService, mapAnchorStatus } from "./anchor";
 import { applyAnchorSessionTransition } from "./anchor-status";
+import {
+  applyWithdrawalTransition,
+  mapAnchorStatusToWithdrawalStatus,
+} from "./withdrawal-status";
 import { audit } from "./audit";
 import { AuditAction } from "./audit-actions";
 import {
@@ -204,9 +208,26 @@ export async function applySep24Callback(
     select: { id: true, status: true, kind: true, userId: true },
   });
 
+  const correlationId = `job_sep24_callback_${callback.externalTransactionId}`;
+  const withdrawal = await prisma.withdrawal?.findUnique?.({
+    where: { anchorTxId: callback.externalTransactionId },
+  });
+  if (withdrawal) {
+    const wKeys = await accountPublicKeys([withdrawal.userId]);
+    await applyWithdrawalTransition({
+      withdrawalId: withdrawal.id,
+      nextStatus: mapAnchorStatusToWithdrawalStatus(mapAnchorStatus(callback.rawStatus)),
+      source: "webhook",
+      correlationId,
+      auditAction: sep24LifecycleAction("withdrawal", callback.rawStatus),
+      auditMetadata: sep24CallbackAuditMetadata(callback),
+      actorPublicKey: wKeys.get(withdrawal.userId),
+    });
+  }
+
   if (sessions.length === 0) {
     await audit({
-      correlationId: `job_sep24_callback_${callback.externalTransactionId}`,
+      correlationId,
       action: AuditAction.SEP24_CALLBACK_UNMATCHED,
       entityType: "anchor_session",
       entityId: callback.externalTransactionId,
@@ -225,6 +246,7 @@ export async function applySep24Callback(
       sessionId: session.id,
       nextStatus: status,
       source: "webhook",
+      correlationId,
       rawStatus: callback.rawStatus,
       extraData: buildExtraData(callback),
       reason: sanitizeStatusReason(callback.message),

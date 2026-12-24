@@ -4,17 +4,8 @@ import { prisma } from "../db";
 import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
-import { anchorService, mapAnchorStatus } from "../services/anchor";
+import { anchorService } from "../services/anchor";
 import { applyAnchorSessionTransition } from "../services/anchor-status";
-import {
-  applyWithdrawalTransition,
-  mapAnchorStatusToWithdrawalStatus,
-} from "../services/withdrawal-status";
-import {
-  accountPublicKeys,
-  sep24CallbackAuditMetadata,
-  sep24LifecycleAction,
-} from "../services/sep24-audit";
 import { rateLimited } from "../lib/rate-limit";
 import {
   applySep24Callback,
@@ -46,6 +37,9 @@ import {
 import {
   sep24CallbackSchema,
   sep24DepositValidationMiddleware,
+  sep24SessionCompleteValidationMiddleware,
+  sep24SessionListValidationMiddleware,
+  sep24SessionStatusValidationMiddleware,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
 import { openApiBody, openApiEnvelope, openApiErrorResponses, openApiIdParams } from "../lib/openapi";
@@ -210,7 +204,7 @@ export default async function anchorRoutes(app: FastifyInstance) {
   app.post(
     "/anchors/sessions/:id/complete",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24SessionCompleteValidationMiddleware],
       ...initLimit,
       schema: {
         tags: ["SEP-24"],
@@ -267,6 +261,12 @@ export default async function anchorRoutes(app: FastifyInstance) {
         nextStatus: "pending_user_transfer_start",
         source: "user",
         ownerUserId: auth.id,
+        correlationId: req.id,
+        actorPublicKey: auth.stellarPublicKey,
+        auditMetadata: {
+          kind: session.kind,
+          externalTransactionId: interactive.id,
+        },
         extraData: {
           interactiveUrl: interactive.url,
           externalTransactionId: interactive.id,
@@ -287,7 +287,7 @@ export default async function anchorRoutes(app: FastifyInstance) {
   app.get(
     "/anchors/sessions",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24SessionListValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],
@@ -350,7 +350,7 @@ export default async function anchorRoutes(app: FastifyInstance) {
   app.get(
     "/anchors/sessions/:id",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24SessionStatusValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],
@@ -405,7 +405,8 @@ export default async function anchorRoutes(app: FastifyInstance) {
         tags: ["SEP-24"],
         summary: "Anchor status webhook",
         description: "Receives signed webhook status notifications from SEP-24 anchors.",
-        body: openApiBody(sep24CallbackSchema),
+        querystring: openApiBody(sep24CallbackQuerySchema, { enforce: false }),
+        body: openApiBody(sep24CallbackSchema, { enforce: false }),
         response: {
           200: {
             type: "object",
@@ -431,23 +432,6 @@ export default async function anchorRoutes(app: FastifyInstance) {
       sep24CallbackQuerySchema.parse(req.query ?? {});
       const callback = sep24CallbackSchema.parse(req.body ?? {});
       const result = await applySep24Callback(callback);
-
-      const withdrawal = await prisma.withdrawal.findUnique({
-        where: { anchorTxId: callback.externalTransactionId },
-      });
-      if (withdrawal) {
-        const publicKeys = await accountPublicKeys([withdrawal.userId]);
-        await applyWithdrawalTransition({
-          withdrawalId: withdrawal.id,
-          nextStatus: mapAnchorStatusToWithdrawalStatus(
-            mapAnchorStatus(callback.rawStatus)
-          ),
-          source: "webhook",
-          auditAction: sep24LifecycleAction("withdrawal", callback.rawStatus),
-          auditMetadata: sep24CallbackAuditMetadata(callback),
-          actorPublicKey: publicKeys.get(withdrawal.userId),
-        });
-      }
 
       // 200 regardless of whether a session matched or the transition applied:
       // anchors retry non-2xx responses, and re-delivering a callback that was

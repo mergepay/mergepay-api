@@ -83,8 +83,88 @@ export interface ComputedShare {
 }
 
 /**
+ * A percentage weight is quantized to a millionth of a percent before any
+ * money arithmetic runs — far finer than the ±0.001 tolerance on the total, so
+ * no percentage the request schema accepts loses meaningful precision — and
+ * the allocation itself is then integer-only.
+ */
+const PERCENT_WEIGHT_SCALE = 1_000_000;
+
+/**
+ * Allocate `total` stroops across non-negative integer `weights` without
+ * creating or losing a stroop (#1348).
+ *
+ * This is the largest-remainder method: entry `i` first receives
+ * `floor(total * weights[i] / sum(weights))`, then the stroops that flooring
+ * left over — always fewer than the number of entries — are handed out one at
+ * a time, largest fractional remainder first, with list position breaking
+ * ties (earlier first). Consequently:
+ *
+ *   - the result sums to exactly `total`;
+ *   - every entry is within one stroop of its exact proportional share, so no
+ *     entry is ever negative and none absorbs another entry's rounding;
+ *   - with equal weights the `total % n` leftover stroops go one each to the
+ *     first `total % n` entries (5 stroops among 3 is `[2, 2, 1]`);
+ *   - the result depends only on the inputs: the tie-break makes the order
+ *     total, so it never hinges on sort stability.
+ *
+ * @throws {RangeError} when `total` is negative, a weight is negative, or the
+ *   weights sum to zero — caller bugs `computeShares` rules out before calling.
+ */
+export function allocateStroops(total: bigint, weights: readonly bigint[]): bigint[] {
+  if (total < 0n) throw new RangeError("allocateStroops: total must not be negative");
+  if (weights.length === 0) return [];
+
+  let weightSum = 0n;
+  for (const weight of weights) {
+    if (weight < 0n) throw new RangeError("allocateStroops: weights must not be negative");
+    weightSum += weight;
+  }
+  if (weightSum === 0n) throw new RangeError("allocateStroops: weights must not all be zero");
+
+  const shares = weights.map((weight) => (total * weight) / weightSum);
+  const fractions = weights.map((weight) => (total * weight) % weightSum);
+
+  let leftover = total - shares.reduce((sum, share) => sum + share, 0n);
+  const order = weights
+    .map((_, index) => index)
+    .sort((a, b) =>
+      fractions[a] === fractions[b] ? a - b : fractions[a] > fractions[b] ? -1 : 1
+    );
+  for (const index of order) {
+    if (leftover === 0n) break;
+    shares[index] += 1n;
+    leftover -= 1n;
+  }
+  return shares;
+}
+
+/** A percentage as an integer weight in millionths of a percent. */
+function percentWeight(percent: number, userId: string): bigint {
+  if (!Number.isFinite(percent) || percent < 0) {
+    throw new SettlementEngineError(
+      SETTLEMENT_ENGINE_ERROR_CODES.INVALID_SPLIT_PERCENT,
+      `Percent for "${userId}" must be a finite, non-negative number`
+    );
+  }
+  return BigInt(Math.round(percent * PERCENT_WEIGHT_SCALE));
+}
+
+/**
  * Split `amount` across participants according to `splitType`.
- * The first participant absorbs any rounding remainder so shares sum exactly.
+ *
+ * All arithmetic runs in integer stroops. Custom amounts pass through as given
+ * and must sum to the total exactly. Equal and percentage splits are allocated
+ * by {@link allocateStroops}: each participant gets the floor of their exact
+ * share, and the few stroops flooring leaves over go one each to the
+ * participants with the largest fractional remainder, list order breaking
+ * ties. The shares therefore always sum to exactly `amount`, and no
+ * participant carries more than one stroop beyond their exact share.
+ *
+ * A percentage split is allocated by the percentages' own proportions, so a
+ * set the ±{@link PERCENT_TOTAL_TOLERANCE} tolerance admits without summing to
+ * exactly 100 is scaled to the total instead of leaving the gap — positive or
+ * negative — on whichever participant happens to be listed first.
  */
 export function computeShares(
   amount: string,
@@ -141,32 +221,18 @@ export function computeShares(
         `Percentages must sum to 100 (got ${pctTotal})`
       );
     }
-    const computed = shares.map((s) => {
-      // total * percent / 100, in stroops
-      const pctMilli = BigInt(Math.round((s.percent ?? 0) * 1000)); // 3dp of percent
-      const stroops = (total * pctMilli) / 100000n;
-      return { userId: s.userId, stroops };
-    });
-    return fixRemainder(computed, total);
+    const weights = shares.map((s) => percentWeight(s.percent ?? 0, s.userId));
+    return toComputedShares(shares, allocateStroops(total, weights));
   }
 
   // equal split
-  const n = BigInt(shares.length);
-  const base = total / n;
-  const computed = shares.map((s) => ({ userId: s.userId, stroops: base }));
-  return fixRemainder(computed, total);
+  return toComputedShares(shares, allocateStroops(total, shares.map(() => 1n)));
 }
 
-function fixRemainder(
-  computed: { userId: string; stroops: bigint }[],
-  total: bigint
-): ComputedShare[] {
-  const sum = computed.reduce((a, c) => a + c.stroops, 0n);
-  const remainder = total - sum;
-  if (computed.length > 0) computed[0].stroops += remainder;
-  return computed.map((c) => ({
-    userId: c.userId,
-    shareAmount: fromStroops(c.stroops),
+function toComputedShares(shares: ShareInput[], stroops: bigint[]): ComputedShare[] {
+  return shares.map((s, index) => ({
+    userId: s.userId,
+    shareAmount: fromStroops(stroops[index]),
   }));
 }
 

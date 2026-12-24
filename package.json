@@ -5,11 +5,13 @@
   "description": "Mergepay API \u2014 Stellar-native group expense settlement backend.",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "dev:checked": "npm run db:migration-health && npm run dev",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "worker": "tsx src/worker/index.ts",
     "worker:start": "node dist/worker/index.js",
     "test": "vitest run",
+    "test:checked": "npm run db:migration-health && npm test",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "test:integration": "vitest run --config vitest.integration.config.ts",

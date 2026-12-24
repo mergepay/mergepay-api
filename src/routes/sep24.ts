@@ -26,6 +26,7 @@ import {
   buildPage,
   cursorFilter,
   cursorOrderBy,
+  decodeCursor,
   requireCursor,
   takeForPage,
 } from "../lib/pagination";
@@ -43,12 +44,13 @@ import {
   sep24DepositRequestSchema,
   sep24InitQuerySchema,
   sep24NoParamsSchema,
-  sep24TransactionQuerySchema,
+  sep24TransactionStatusQuerySchema,
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
   sep24DepositValidationMiddleware,
   sep24TransactionHistoryValidationMiddleware,
+  sep24TransactionStatusValidationMiddleware,
   sep24WithdrawValidationMiddleware,
 } from "../schemas/sep24";
 
@@ -95,6 +97,8 @@ const sep24TransactionResponse: Record<string, unknown> = {
 
 /** Rate-limit route option wired onto SEP-24 deposit/withdraw initiation endpoints (#1290). */
 export const sep24DepositInitiateRateLimit = rateLimited("anchorInit");
+/** Maximum JSON payload accepted by either interactive initiation endpoint. */
+export const SEP24_INIT_BODY_LIMIT_BYTES = 8 * 1024;
 
 export default async function sep24Routes(app: FastifyInstance) {
   // SEP-24 rate limits (#1026). The global budget is 100 requests per window
@@ -115,6 +119,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     {
       preHandler: [app.authenticate, sep24DepositValidationMiddleware],
       ...initLimit,
+      bodyLimit: SEP24_INIT_BODY_LIMIT_BYTES,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 deposit flow with Zod validation",
@@ -158,6 +163,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     {
       preHandler: [app.authenticate, sep24WithdrawValidationMiddleware],
       ...initLimit,
+      bodyLimit: SEP24_INIT_BODY_LIMIT_BYTES,
       schema: {
         tags: ["SEP-24"],
         summary: "Initiate SEP-24 withdrawal flow with Zod validation",
@@ -210,17 +216,21 @@ export default async function sep24Routes(app: FastifyInstance) {
   app.get(
     "/sep24/transaction",
     {
-      preHandler: [app.authenticate],
+      // Validated in a preHandler (#1099), after authentication and before the
+      // handler's database read, like the list route below.
+      preHandler: [app.authenticate, sep24TransactionStatusValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],
         summary: "Poll SEP-24 transaction status",
         description:
-          "Returns the SEP-24 transaction object for one deposit or withdrawal, including Mergepay's status timeline.",
-        // Documented but not compiler-enforced: the handler is the only
-        // validator, so a rejection arrives in the VALIDATION_ERROR envelope
-        // with `issues` naming the field.
-        querystring: openApiBody(sep24TransactionQuerySchema, { enforce: false }),
+          "Returns the SEP-24 transaction object for one deposit or withdrawal, including Mergepay's status timeline. " +
+          "Look the transaction up by `id`: the Mergepay session id or the anchor's transaction id. " +
+          "SEP-24's `stellar_transaction_id` and `external_transaction_id` locators are not supported and are rejected with a 400 naming them.",
+        // Documented but not compiler-enforced: Zod is the only validator, so a
+        // rejection arrives in the VALIDATION_ERROR envelope with `issues`
+        // naming the field.
+        querystring: openApiBody(sep24TransactionStatusQuerySchema, { enforce: false }),
         response: {
           200: sep24TransactionResponse,
         },
@@ -229,7 +239,7 @@ export default async function sep24Routes(app: FastifyInstance) {
     async (req) => {
       const auth = requireUser(req);
       sep24NoParamsSchema.parse(req.params ?? {});
-      const { id } = sep24TransactionQuerySchema.parse(req.query ?? {});
+      const { id } = sep24TransactionStatusQuerySchema.parse(req.query ?? {});
 
       // Scoped to the caller, so another user's transaction is a 404 rather
       // than a 403: a status poll must not confirm that an id exists
@@ -314,6 +324,8 @@ export default async function sep24Routes(app: FastifyInstance) {
         status,
         startDate,
         endDate,
+        no_older_than,
+        paging_id,
       } = parseSep24TransactionHistoryQuery(req.query);
 
       if (account && account !== auth.stellarPublicKey) {
@@ -322,7 +334,22 @@ export default async function sep24Routes(app: FastifyInstance) {
         );
       }
 
-      const position = requireCursor(cursor);
+      let pagingPosition = paging_id ? decodeCursor(paging_id) : null;
+      if (
+        paging_id &&
+        !pagingPosition &&
+        typeof prisma.anchorSession.findFirst === "function"
+      ) {
+        const pagingRow = await prisma.anchorSession.findFirst({
+          where: {
+            userId: auth.id,
+            OR: [{ id: paging_id }, { externalTransactionId: paging_id }],
+          },
+          select: { id: true, createdAt: true },
+        });
+        pagingPosition = pagingRow ?? null;
+      }
+      const position = requireCursor(cursor) ?? pagingPosition;
 
       // The `kind` filter is the view's normalisation written as a query, not
       // the stored column read literally: `toSep24Kind` treats anything other
@@ -337,7 +364,14 @@ export default async function sep24Routes(app: FastifyInstance) {
           : kind === "withdrawal"
             ? { kind: "withdrawal" }
             : { kind: { not: "withdrawal" } };
-      const createdAt = dateRangeWhere({ startDate, endDate });
+      let createdAt = dateRangeWhere({ startDate, endDate });
+      if (no_older_than) {
+        const lowerBound =
+          createdAt?.gte && createdAt.gte > no_older_than
+            ? createdAt.gte
+            : no_older_than;
+        createdAt = { ...(createdAt ?? {}), gte: lowerBound };
+      }
       const cursorScope = cursorFilter(position, order);
       const filters = [
         { userId: auth.id },

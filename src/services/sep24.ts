@@ -46,7 +46,7 @@ import {
   validateSep24WithdrawalRequest,
   type Sep24Callback,
 } from "../schemas/sep24";
-import { audit, auditTx } from "./audit";
+import { audit, logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
 import { anchorService, mapAnchorStatus } from "./anchor";
 import { applyAnchorSessionTransition } from "./anchor-status";
@@ -548,12 +548,12 @@ export async function startSep24InteractiveFlow(
         status: "incomplete",
       },
     });
-    await auditTx(tx, {
+    await logActionTx(tx, {
+      actorId: actor.id,
       correlationId,
-      userId: actor.id,
       action: sep24StartAction(kind),
-      entityType: "anchor_session",
-      entityId: created.id,
+      resourceType: "anchor_session",
+      resourceId: created.id,
       actorPublicKey: actor.stellarPublicKey,
       metadata: {
         kind,

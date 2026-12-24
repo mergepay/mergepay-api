@@ -52,7 +52,8 @@ export const AuditAction = {
 
   // ── Treasury tx proposals (signature collector, caller-supplied XDR) ──
   TREASURY_TX_PROPOSAL_CREATED: "treasury.tx_proposal.created",
-  TREASURY_TX_PROPOSAL_SIGNATURE_ADDED: "treasury.tx_proposal.signature_added",
+  TREASURY_TX_PROPOSAL_SIGNED: "treasury.tx_proposal.signed",
+  TREASURY_TX_PROPOSAL_SIGNATURE_ADDED: "treasury.tx_proposal.signed",
   TREASURY_TX_PROPOSAL_PENDING_UPDATED: "treasury.tx_proposal.pending_updated",
   TREASURY_TX_PROPOSAL_READY: "treasury.tx_proposal.ready",
   TREASURY_TX_PROPOSAL_SUBMITTED: "treasury.tx_proposal.submitted",
@@ -62,6 +63,13 @@ export const AuditAction = {
   // ── Settlements ─────────────────────────────────────────────────────
   SETTLEMENT_CREATED: "settlement.created",
   SETTLEMENT_INITIATED: "settlement.created",
+  SETTLEMENT_CREATE: "settlement.create",
+  SETTLEMENT_STATUS_CHANGED: "settlement.status_changed",
+  SETTLEMENT_VERIFICATION_FAILED: "settlement.verification_failed",
+  SETTLEMENT_COMPLETED: "settlement.completed",
+  SETTLEMENT_CONFIRM: "settlement.confirm",
+  SETTLEMENT_EXECUTE: "settlement.execute",
+  SETTLEMENT_EXECUTE_VALIDATION_FAILED: "settlement.execute.validation_failed",
   EXPENSE_CREATE: "expense.create",
   EXPENSE_UPDATE: "expense.update",
   EXPENSE_DELETE: "expense.delete",

@@ -7,7 +7,9 @@ export class SubmissionFailure extends Error {
   constructor(
     readonly rejection: AppError,
     readonly actorPublicKey: string | null,
-    readonly version: Date
+    readonly version: Date,
+    /** A stable provider code for the internal proposal failure field only. */
+    readonly failureReason: string = rejection.message
   ) {
     super(rejection.code);
   }
@@ -23,10 +25,19 @@ export async function submitTreasuryTransaction(
   } catch (error) {
     const rejection = error instanceof AppError
       ? error
-      : Errors.upstream(
-          `Stellar rejected the multisig transaction: ${error instanceof Error ? error.message : String(error)}`
-        );
-    throw new SubmissionFailure(rejection, actorPublicKey, version);
+      : Errors.upstream("Stellar rejected the multisig transaction");
+    // Horizon's tx_* result codes are useful when operators inspect a failed
+    // proposal. Keep only that stable code in the row; exception text can also
+    // carry response details and must not flow into the API error message.
+    const providerCode = error instanceof Error
+      ? /\btx_[a-z0-9_]+\b/i.exec(error.message)?.[0]
+      : undefined;
+    throw new SubmissionFailure(
+      rejection,
+      actorPublicKey,
+      version,
+      providerCode ?? rejection.message
+    );
   }
 }
 

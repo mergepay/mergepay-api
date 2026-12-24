@@ -146,7 +146,7 @@ async function persistSubmissionFailure(
 
     await db.treasuryTxProposal.update({
       where: { id: proposal.id },
-      data: { status: STATUS.failed, failureReason: failure.rejection.message },
+      data: { status: STATUS.failed, failureReason: failure.failureReason },
     });
     await auditMultisigActionTx(db, {
       userId: args.userId,
@@ -522,7 +522,7 @@ export const treasurySignaturesService = {
             entityType: "treasury_tx_proposal",
             actorPublicKey: sig.publicKey,
             correlationId: args.correlationId ?? null,
-            action: AuditAction.TREASURY_TX_PROPOSAL_SIGNATURE_ADDED,
+            action: AuditAction.TREASURY_TX_PROPOSAL_SIGNED,
             metadata: {
               // Proposal id and signing timestamp make each signature row
               // traceable on its own (#1064).

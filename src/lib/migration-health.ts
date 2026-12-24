@@ -459,7 +459,7 @@ function checkMigrationHealthOnce(options?: {
         diagnostics.push(
           `❌ Drift check could not complete: \`prisma migrate diff\` exited with code ${status}`
         );
-        const errorPreview = extractDriftSql(driftOutput, dbUrl);
+        const errorPreview = extractValidationDiagnostics(driftOutput, dbUrl);
         for (const line of errorPreview) {
           diagnostics.push(`     ${line}`);
         }
@@ -603,22 +603,30 @@ export function formatHealthReport(status: MigrationHealthStatus): string {
   return lines.join("\n");
 }
 
-function parseIntArg(args: readonly string[], name: string): number | undefined {
+/**
+ * The first `--<name>=N` or `--<name> N` whose value is an integer of at least
+ * `min`. An empty value is not a number (`Number("")` is 0), so `--timeout=`
+ * cannot turn into a 0 ms timeout, which `execSync` treats as no timeout.
+ */
+function parseIntArg(args: readonly string[], name: string, min: number): number | undefined {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    let value: string | undefined;
     if (arg.startsWith(`--${name}=`)) {
-      const parsed = Number(arg.slice(name.length + 3));
-      if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+      value = arg.slice(name.length + 3);
     } else if (arg === `--${name}` && i + 1 < args.length) {
-      const parsed = Number(args[i + 1]);
-      if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+      value = args[i + 1];
     }
+    if (value === undefined || value.trim() === "") continue;
+    const parsed = Number(value);
+    if (Number.isInteger(parsed) && parsed >= min) return parsed;
   }
   return undefined;
 }
 
+/** `--timeout` must be positive: 0 would disable the per-command timeout. */
 function parseTimeoutArg(args: readonly string[]): number | undefined {
-  return parseIntArg(args, "timeout");
+  return parseIntArg(args, "timeout", 1);
 }
 
 /** Testable CLI adapter retained for the existing migration-health script. */
@@ -629,7 +637,8 @@ export function runMigrationHealthCli(
   options?: Parameters<typeof checkMigrationHealth>[0]
 ): number {
   const cliTimeout = parseTimeoutArg(args);
-  const cliRetries = parseIntArg(args, "retries");
+  // `--retries 0` is meaningful: one attempt, no retry.
+  const cliRetries = parseIntArg(args, "retries", 0);
   const mergedOptions = {
     ...options,
     ...(cliTimeout !== undefined && options?.commandTimeoutMs === undefined

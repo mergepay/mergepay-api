@@ -16,19 +16,25 @@ npm run prisma:validate
 ```
 Fails fast if `prisma/schema.prisma` has syntactic errors, missing relations, or invalid type references before contacting any database.
 
-### 2. Migration Deployment
+### 2. Unapplied Migrations Must Fail the Health Check (`migration` job, #1166)
+```bash
+npm run --silent db:migration-health -- --json --retries 3
+```
+Runs against the `migration` job's fresh database before any migration is applied, so every committed migration is pending. The step passes only if the check exits non-zero **and** reports `"statusCode": "pending_migrations"`. This shows that the gate catches a database that is behind. A check that passed here would also pass a production database that a deploy forgot to migrate. It is the job's first step to reach the database, so `--retries 3` retries a `connection_error` (#1172); `pending_migrations` is never retried.
+
+### 3. Migration Deployment
 ```bash
 npx prisma migrate deploy
 ```
 Applies all pending migrations in order against the test database.
 
-### 3. Migration Status
+### 4. Migration Health Check
 ```bash
-npm run prisma:status
+npm run db:migration-health -- --retries 3   # migration and integration jobs
 ```
-Verifies that all migrations in `prisma/migrations` are applied and up-to-date. This runs `scripts/check-migration-health.ts`, which also performs the automated drift check below and emits one structured report.
+Verifies that all migrations in `prisma/migrations` are applied and up-to-date. `scripts/check-migration-health.ts` (also run by `npm run prisma:status`) performs the automated drift check below as well and emits one structured report. `--retries 3` retries a transient `connection_error` with a short backoff; every other failure is reported on the first attempt (#1172). In the `migration` job this is the step that must now pass, after step 2 required it to fail.
 
-### 4. Schema Drift Detection
+### 5. Schema Drift Detection
 ```bash
 npm run prisma:check-drift
 ```
@@ -69,6 +75,8 @@ The JSON report carries the same information: `diagnostics` holds the preview li
 | `synced` | 0 | Schema, migrations and database agree |
 | `pending_migrations` | 1 | Migrations are committed but not applied |
 | `failed_migration` | 1 | A migration is recorded as failed |
+| `history_diverged` | 1 | The database's migration history differs from `prisma/migrations` |
+| `invalid_migration_files` | 1 | A migration folder has a missing or empty `migration.sql` |
 | `schema_drift` | 1 | The database differs from `prisma/schema.prisma` |
 | `drift_check_error` | 1 | The drift comparison could not run |
 | `schema_invalid` | 1 | `prisma validate` rejected the schema |

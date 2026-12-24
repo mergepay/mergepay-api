@@ -442,7 +442,7 @@ describe("treasury multisig signature collection (#653)", () => {
     expect(h.submitCalls).toHaveLength(0);
 
     const actions = await auditActions(proposalId);
-    expect(actions).toContain("treasury.tx_proposal.signature_added");
+    expect(actions).toContain("treasury.tx_proposal.signed");
     expect(actions).not.toContain("treasury.tx_proposal.ready");
   });
 
@@ -491,7 +491,7 @@ describe("treasury multisig signature collection (#653)", () => {
 
     expect(await auditActions(proposalId)).toEqual(
       expect.arrayContaining([
-        "treasury.tx_proposal.signature_added",
+        "treasury.tx_proposal.signed",
         "treasury.tx_proposal.ready",
         "treasury.tx_proposal.submitted",
       ])
@@ -507,7 +507,7 @@ describe("treasury multisig signature collection (#653)", () => {
     expect(responses.map((res) => res.statusCode)).toEqual([200, 200]);
     expect(h.submitCalls).toHaveLength(1);
     const rows = await prisma.auditLog.findMany({ where: { entityId: proposalId } });
-    const signed = rows.filter((r) => r.action === "treasury.tx_proposal.signature_added");
+    const signed = rows.filter((r) => r.action === "treasury.tx_proposal.signed");
     expect(signed).toHaveLength(2);
     for (const admin of [adminA, adminB]) {
       expect(signed.find((r) => r.userId === admin.id)).toMatchObject({
@@ -737,7 +737,7 @@ describe("treasury multisig read-back and failure handling (#653)", () => {
     });
     expect(JSON.stringify(failures)).not.toContain("tx_failed");
     expect(actions).not.toContain("treasury.tx_proposal.ready");
-    expect(actions.filter((a) => a === "treasury.tx_proposal.signature_added")).toHaveLength(1);
+    expect(actions.filter((a) => a === "treasury.tx_proposal.signed")).toHaveLength(1);
   });
 
   it("cascades stored signatures when a proposal row is removed", async () => {

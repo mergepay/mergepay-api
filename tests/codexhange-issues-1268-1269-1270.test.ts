@@ -5,9 +5,9 @@ import {
   isTransientHorizonError,
   retryWithBackoff,
 } from "../src/utils/retry";
-import { expenseListQuerySchema } from "../../src/services/expenses";
-import { AuditAction } from "../../src/services/audit-actions";
-import { sep24DepositInitiationSchema } from "../../src/schemas/sep24";
+import { expenseListQuerySchema } from "../src/services/expenses";
+import { AuditAction } from "../src/services/audit-actions";
+import { sep24DepositInitiationSchema } from "../src/schemas/sep24";
 
 describe("Horizon retry policy (#1269)", () => {
   it("retries transient status codes and fails fast on 4xx client errors", async () => {

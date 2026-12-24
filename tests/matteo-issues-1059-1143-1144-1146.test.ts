@@ -10,7 +10,7 @@ import { suggestSettlements } from "../src/services/settlement";
 describe("SEP-24 session status validation (#1059)", () => {
   it("accepts canonical SEP-24 wire params", () => {
     expect(validateSep24DepositParams({ assetCode: "USDC" })).toMatchObject({ assetCode: "USDC" });
-    expect(validateSep24WithdrawParams({ asset_code: "USDC" })).toBeTruthy();
+    expect(validateSep24WithdrawParams({ asset_code: "USDC", amount: "5" })).toBeTruthy();
   });
 
   it("rejects unknown keys", () => {

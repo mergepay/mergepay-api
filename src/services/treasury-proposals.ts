@@ -522,7 +522,6 @@ export const treasuryProposalsService = {
             // Skip signatures from non-group members silently.
             continue;
           }
-
           // Check if this member has already approved this proposal.
           const memberUserId = memberUserIds.get(matched);
           if (memberUserId && approvedUserIds.has(memberUserId)) {

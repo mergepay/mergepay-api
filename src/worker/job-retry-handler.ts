@@ -73,6 +73,7 @@ export async function executeWorkerJobWithRetry<T>(
   const jobType = options.jobType ?? "worker_task";
   const jobId = options.jobId ?? taskName;
   const job = jobLogger(jobType, jobId, log);
+  const startedAt = Date.now();
 
   let lastError: unknown;
 
@@ -89,6 +90,7 @@ export async function executeWorkerJobWithRetry<T>(
         task: taskName,
         attempt,
         maxAttempts: policy.maxAttempts,
+        durationMs: Date.now() - startedAt,
       });
       return {
         success: true,
@@ -111,6 +113,7 @@ export async function executeWorkerJobWithRetry<T>(
           retryable,
           reason,
           outcome: "dead_letter",
+          durationMs: Date.now() - startedAt,
         });
 
         // Opt-in durable dead-letter record. The structured log above is
@@ -163,6 +166,7 @@ export async function executeWorkerJobWithRetry<T>(
         retryable,
         delayMs,
         reason,
+        durationMs: Date.now() - startedAt,
         err: error,
       });
 

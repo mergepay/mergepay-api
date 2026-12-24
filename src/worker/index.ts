@@ -1972,7 +1972,7 @@ if (env.NODE_ENV !== "test") {
   // Config validation already ran at module load; this catches a worker started
   // against an environment missing the external endpoints it depends on.
   if (!config.DATABASE_URL || !config.HORIZON_URL || !config.ANCHOR_HOME_DOMAIN) {
-    console.error("❌ Critical configuration missing for worker. Exiting.");
+    log.error({ jobType: "worker_cycle", outcome: "configuration_missing" }, "critical configuration missing for worker");
     process.exit(1);
   }
   connectWithRetry(prisma, { logger: log })

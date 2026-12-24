@@ -18,19 +18,31 @@ export interface DriftCheckResult {
   validSchema: boolean;
   syncedMigrations: boolean;
   driftDetected: boolean;
+  connectionError: boolean;
   diagnostics: string[];
+}
+
+function isConnectionFailure(error: unknown): boolean {
+  const record = error as { message?: string; stdout?: unknown; stderr?: unknown };
+  const output = [record?.message, record?.stdout, record?.stderr]
+    .filter((value) => value !== undefined && value !== null)
+    .map(String)
+    .join("\n");
+  return /P100[0-3]|P1017|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|timed out|can't reach database|authentication failed/i.test(output);
 }
 
 export function formatDriftDiagnostics(options: {
   schemaValid?: boolean;
   migrationsSynced?: boolean;
   driftDetected?: boolean;
+  connectionError?: boolean;
   dbUrlPresent?: boolean;
 } = {}): DriftCheckResult {
   const diagnostics: string[] = [];
   const validSchema = options.schemaValid ?? true;
   const syncedMigrations = options.migrationsSynced ?? true;
   const driftDetected = options.driftDetected ?? false;
+  const connectionError = options.connectionError ?? false;
   const dbUrlPresent = options.dbUrlPresent ?? false;
 
   if (validSchema) {
@@ -42,14 +54,18 @@ export function formatDriftDiagnostics(options: {
   if (dbUrlPresent) {
     if (syncedMigrations) {
       diagnostics.push("✅ All database migrations are applied and up to date");
+    } else if (connectionError) {
+      diagnostics.push("❌ Database connection failed: unable to verify migration status");
     } else {
       diagnostics.push("⚠️ Migration status check reported unapplied migrations");
     }
 
-    if (!driftDetected) {
-      diagnostics.push("✅ Zero schema drift detected between database and schema.prisma");
-    } else {
+    if (driftDetected) {
       diagnostics.push("❌ Schema drift detected: database model differs from schema.prisma");
+    } else if (connectionError) {
+      diagnostics.push("❌ Database connection failed: unable to compare database schema with schema.prisma");
+    } else {
+      diagnostics.push("✅ Zero schema drift detected between database and schema.prisma");
     }
   } else {
     diagnostics.push("ℹ️ DATABASE_URL not set; skipping on-chain database drift comparison");
@@ -59,8 +75,15 @@ export function formatDriftDiagnostics(options: {
     validSchema,
     syncedMigrations,
     driftDetected,
+    connectionError,
     diagnostics,
   };
+}
+
+export function driftCheckFailed(
+  result: Pick<DriftCheckResult, "validSchema" | "syncedMigrations" | "driftDetected" | "connectionError">
+): boolean {
+  return !result.validSchema || !result.syncedMigrations || result.driftDetected || result.connectionError;
 }
 
 export function runDriftDiagnostics(options?: {
@@ -83,6 +106,7 @@ export function runDriftDiagnostics(options?: {
 
   let migrationsSynced = false;
   let driftDetected = false;
+  let connectionError = false;
 
   if (dbUrl) {
     try {
@@ -91,8 +115,9 @@ export function runDriftDiagnostics(options?: {
         stdio: "pipe",
       });
       migrationsSynced = true;
-    } catch {
+    } catch (error) {
       migrationsSynced = false;
+      if (isConnectionFailure(error)) connectionError = true;
     }
 
     try {
@@ -101,8 +126,12 @@ export function runDriftDiagnostics(options?: {
         stdio: "pipe",
       });
       driftDetected = false;
-    } catch {
-      driftDetected = true;
+    } catch (error) {
+      if (isConnectionFailure(error)) {
+        connectionError = true;
+      } else {
+        driftDetected = true;
+      }
     }
   }
 
@@ -110,6 +139,7 @@ export function runDriftDiagnostics(options?: {
     schemaValid,
     migrationsSynced,
     driftDetected,
+    connectionError,
     dbUrlPresent: Boolean(dbUrl),
   });
 }
@@ -119,7 +149,7 @@ if (typeof require !== "undefined" && require.main === module) {
   for (const line of result.diagnostics) {
     console.log(line);
   }
-  if (!result.validSchema || result.driftDetected) {
+  if (driftCheckFailed(result)) {
     process.exit(1);
   }
 }

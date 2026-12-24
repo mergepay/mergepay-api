@@ -72,9 +72,9 @@ describe("member management audit vocabulary (#1270)", () => {
 
 describe("SEP-24 deposit request validation and audit action (#1271)", () => {
   it("accepts valid deposit payloads and rejects invalid ones", () => {
-    expect(sep24DepositInitiationSchema.safeParse({ assetCode: "USDC" }).success).toBe(true);
-    expect(sep24DepositInitiationSchema.safeParse({ assetCode: "USDC", amount: "-1" }).success).toBe(false);
-    expect(sep24DepositInitiationSchema.safeParse({ assetCode: "USDC", unexpected: true }).success).toBe(false);
+    expect(sep24DepositInitiationSchema.safeParse({ body: { assetCode: "USDC" } }).success).toBe(true);
+    expect(sep24DepositInitiationSchema.safeParse({ body: { assetCode: "USDC", amount: "-1" } }).success).toBe(false);
+    expect(sep24DepositInitiationSchema.safeParse({ body: { assetCode: "USDC", unexpected: true } }).success).toBe(false);
   });
 
   it("uses the canonical deposit audit action", () => {

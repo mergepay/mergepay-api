@@ -5,7 +5,7 @@ import { stellarAccountIdSchema } from "../lib/stellar-validation";
 import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
-import { requireMembership, requireAdmin } from "../services/access";
+import { requireMembership, requireAdmin, requireActiveAdmin } from "../services/access";
 import { groupMembership, requireGroupAdmin, requireGroupMember } from "../middleware";
 import { validateRequest } from "../middleware/validate-request";
 import { stellar } from "../services/stellar";
@@ -874,7 +874,7 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     const { id, memberId } = req.params as { id: string; memberId: string };
     const body = req.body as MemberRoleInput;
     const updated = await prisma.$transaction(async (tx) => {
-      await requireAdmin(id, auth.id, tx);
+      await requireActiveAdmin(id, auth.id, tx);
       const member = await tx.groupMember.findUnique({
         where: { groupId_userId: { groupId: id, userId: memberId } },
         include: { user: true },
@@ -1017,7 +1017,7 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
     const updated = await prisma.$transaction(async (tx) => {
       // Authorization is re-checked inside the transaction so a concurrent
       // demotion of the caller cannot let an ex-admin land one last write.
-      await requireAdmin(id, auth.id, tx);
+      await requireActiveAdmin(id, auth.id, tx);
 
       const target = await tx.groupMember.findUnique({
         where: { groupId_userId: { groupId: id, userId: body.userId } },

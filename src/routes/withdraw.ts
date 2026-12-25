@@ -19,10 +19,12 @@ import { applyWithdrawalTransition } from "../services/withdrawal-status";
 import { isPositive } from "../services/money";
 import { validateRequest } from "../middleware/validate-request";
 import {
+  sep24SessionQuerySchema,
   sep24WithdrawalParamsSchema,
   sep24WithdrawalRequestBodySchema,
   type Sep24WithdrawalRequestBody,
 } from "../validations/sep24";
+import { sep24WithdrawalStatusValidationMiddleware } from "../schemas/sep24";
 import {
   signedXdrRequestSchema,
   type SignedXdrRequest,
@@ -252,11 +254,8 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
           nextStatus: "processing",
           source: "user",
           ownerUserId: auth.id,
-          // The JWT is stored atomically with the transition so the worker
-          // can poll the anchor for this withdrawal's status later — the
-          // server cannot mint one itself (the SEP-10 challenge must be
-          // signed by the user's key), and without it a lost webhook would
-          // leave the withdrawal stuck in `processing` forever.
+          correlationId: req.id,
+          actorPublicKey: auth.stellarPublicKey,
           extraData: { anchorTxId: result.id, anchorToken: token },
         });
         return {
@@ -270,6 +269,9 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
           nextStatus: "failed",
           source: "user",
           ownerUserId: auth.id,
+          correlationId: req.id,
+          actorPublicKey: auth.stellarPublicKey,
+          auditAction: AuditAction.ANCHOR_WITHDRAWAL_FAILED,
         });
         if (error instanceof AppError) throw error;
         throw Errors.upstream("Withdrawal confirmation failed");
@@ -285,16 +287,14 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
       // anchor polls (#693) rather than the global one it shares with every
       // unrelated read.
       ...rateLimited("anchorPoll"),
-      preHandler: [
-        app.authenticate,
-        validateRequest({ params: sep24WithdrawalParamsSchema }),
-      ],
+      preHandler: [app.authenticate, sep24WithdrawalStatusValidationMiddleware],
       schema: {
         tags: ["SEP-24"],
         summary: "Read a withdrawal",
         description:
           "Returns one withdrawal owned by the caller, including the anchor transaction id once the interactive flow has started.",
         params: openApiIdParams(),
+        querystring: openApiBody(sep24SessionQuerySchema, { enforce: false }),
         response: {
           ...openApiEnvelope("withdrawal"),
           ...openApiErrorResponses(401, 403, 404),

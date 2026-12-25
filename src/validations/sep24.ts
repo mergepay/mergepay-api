@@ -147,6 +147,13 @@ export const sep24TransactionStatusQuerySchema = sep24TransactionQuerySchema;
 
 export type Sep24TransactionStatusQuery = Sep24TransactionQuery;
 
+/** Safely parse and validate `GET /api/sep24/transaction` query parameters (#1333). */
+export function parseSep24TransactionStatusQuery(
+  query: unknown
+): Sep24TransactionStatusQuery {
+  return sep24TransactionStatusQuerySchema.parse(query ?? {});
+}
+
 /**
  * Query parameters for SEP-24 transaction *list* polling
  * (`GET /api/sep24/transactions`).
@@ -182,7 +189,12 @@ export const sep24TransactionsQuerySchema = paginationQuerySchema.extend({
   status: sep24StatusSchema.optional(),
   lang: sep24LangSchema.optional(),
   no_older_than: z.coerce.date().optional(),
-  paging_id: z.string().min(1).max(512).optional(),
+  paging_id: z
+    .string()
+    .min(1, "paging_id must not be empty")
+    .max(512, "paging_id is too long")
+    .regex(/^[A-Za-z0-9_:=.-]+$/, "paging_id must be an opaque cursor or transaction identifier")
+    .optional(),
   ...dateRangeQueryShape,
 });
 
@@ -539,7 +551,9 @@ export const sep24WithdrawalRequestBodySchema = z
  * narrow a shipped contract to protect nothing the owner check in either
  * handler (`withdrawal.userId !== auth.id`) does not already.
  */
-export const sep24WithdrawalParamsSchema = z.object({ id: z.string().min(1) });
+export const sep24WithdrawalParamsSchema = z
+  .object({ id: sep24OpaqueIdSchema })
+  .strict();
 
 export type Sep24WithdrawalRequestBody = z.infer<
   typeof sep24WithdrawalRequestBodySchema

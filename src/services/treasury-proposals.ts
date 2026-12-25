@@ -95,7 +95,19 @@ export interface SignatureSubmission {
 function classifyProposalBuildError(error: unknown): Error {
   if (error instanceof Error && error.name === "AppError") return error;
 
+  if (error instanceof Error && error.name === "ZodError") {
+    return Errors.badRequest(
+      "invalid_proposal_input",
+      "Invalid treasury proposal parameters"
+    );
+  }
+
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
   const message = error instanceof Error ? error.message.toLowerCase() : "";
+
   if (message.includes("threshold") || message.includes("signer")) {
     return Errors.badRequest(
       "multisig_configuration_invalid",
@@ -108,11 +120,20 @@ function classifyProposalBuildError(error: unknown): Error {
       "The treasury account sequence is not valid for this proposal"
     );
   }
-  if (message.includes("unique constraint") || message.includes("p2002")) {
+  if (code === "P2002" || message.includes("unique constraint")) {
     return Errors.conflict(
       "proposal_duplicate",
       "A matching treasury proposal already exists"
     );
+  }
+  if (code === "P2003" || code === "P2025") {
+    return Errors.badRequest(
+      "proposal_reference_invalid",
+      "Referenced group or creator does not exist"
+    );
+  }
+  if (code === "P1001" || code === "P1002" || code === "P1017") {
+    return Errors.internal("Treasury proposal could not be persisted");
   }
   return Errors.upstream("The treasury proposal could not be built");
 }
@@ -194,6 +215,13 @@ export const treasuryProposalsService = {
    *   treasury is not enabled or has no funded Stellar account.
    */
   async create(params: CreateProposalParams, threshold: number) {
+    if (!Number.isInteger(threshold) || threshold < 1) {
+      throw Errors.badRequest(
+        "invalid_threshold",
+        "Treasury proposal threshold must be a positive integer"
+      );
+    }
+
     // Build the unsigned payment XDR sourcing from the treasury account.
     const treasury = await prisma.group.findUnique({
       where: { id: params.groupId },
@@ -296,17 +324,21 @@ export const treasuryProposalsService = {
       });
     } catch (error) {
       const classified = classifyProposalBuildError(error);
-      await audit({
-        correlationId: params.correlationId ?? null,
-        userId: params.creatorId,
-        groupId: params.groupId,
-        actorPublicKey: params.creatorPublicKey,
-        action: AuditAction.TREASURY_PROPOSAL_FAILED,
-        entityType: "treasury_proposal_build",
-        entityId: `${params.groupId}:${params.creatorId}`,
-        outcome: "failure",
-        metadata: { errorCode: classified instanceof Error ? classified.name : "unknown" },
-      });
+      try {
+        await audit({
+          correlationId: params.correlationId ?? null,
+          userId: params.creatorId,
+          groupId: params.groupId,
+          actorPublicKey: params.creatorPublicKey,
+          action: AuditAction.TREASURY_PROPOSAL_FAILED,
+          entityType: "treasury_proposal_build",
+          entityId: `${params.groupId}:${params.creatorId}`,
+          outcome: "failure",
+          metadata: { errorCode: classified instanceof Error ? classified.name : "unknown" },
+        });
+      } catch {
+        // Best-effort failure audit must never mask the classified rollback error.
+      }
       throw classified;
     }
 

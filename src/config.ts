@@ -206,6 +206,10 @@ const schema = z.object({
   // before the signature is treated as a replay. Only enforced for anchors that
   // send a timestamp header.
   SEP24_WEBHOOK_TOLERANCE_MS: z.coerce.number().int().positive().default(300000),
+  // Optional per-asset SEP-24 interactive deposit min/max limits, as
+  // "ASSET:min:max,ASSET:min:max" (e.g. "XLM:1:100000,USDC:1:10000").
+  // When unset or missing an asset, defaults from DEFAULT_SEP24_DEPOSIT_LIMITS apply.
+  SEP24_DEPOSIT_LIMITS: z.string().default(""),
 
   // Stable asset configuration
   STABLE_ASSET_CODE: z.string().min(1, "STABLE_ASSET_CODE is required"),

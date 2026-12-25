@@ -55,7 +55,7 @@ import { Errors } from "../errors";
 import { prisma } from "../db";
 import { stellar } from "./stellar";
 import { buildTreasuryPaymentXdr } from "./treasury-stellar";
-import { audit, auditMultisigActionTx, logActionTx } from "./audit";
+import { audit, auditMultisigActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
 import { emitEvent, type MergepayEvent } from "./event";
 import {
@@ -607,14 +607,13 @@ export const treasuryProposalsService = {
         for (const signature of verified.slice(stored.length)) {
           const pk = signature.publicKey;
           const signerUserId = memberUserIds.get(pk) ?? null;
-          await logActionTx(tx, {
-            actorId: signerUserId,
+          await auditMultisigActionTx(tx, {
+            userId: signerUserId,
             groupId: proposal.groupId,
             actorPublicKey: pk,
             correlationId: args.correlationId ?? null,
             action: AuditAction.TREASURY_PROPOSAL_SIGNED,
-            resourceType: "treasury_proposal",
-            resourceId: proposal.id,
+            proposalId: proposal.id,
             outcome: "success",
             metadata: {
               // Proposal id and signing timestamp are mirrored into metadata
@@ -715,6 +714,7 @@ export const treasuryProposalsService = {
     userId: string;
     actorPublicKey?: string | null;
     reason?: string | null;
+    correlationId?: string | null;
   }) {
     return prisma.$transaction(async (tx) => {
       const proposal = await tx.treasuryProposal.findUnique({
@@ -742,13 +742,13 @@ export const treasuryProposalsService = {
       const signatureCount = Array.isArray(proposal.signatures)
         ? proposal.signatures.length
         : 0;
-      await logActionTx(tx, {
-        actorId: args.userId,
+      await auditMultisigActionTx(tx, {
+        userId: args.userId,
         actorPublicKey: args.actorPublicKey ?? null,
         groupId: proposal.groupId,
+        proposalId: proposal.id,
+        correlationId: args.correlationId ?? null,
         action: AuditAction.TREASURY_PROPOSAL_REJECTED,
-        resourceType: "treasury_proposal",
-        resourceId: proposal.id,
         outcome: "success",
         metadata: {
           txHash: proposal.txHash,

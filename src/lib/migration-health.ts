@@ -629,6 +629,90 @@ function parseTimeoutArg(args: readonly string[]): number | undefined {
   return parseIntArg(args, "timeout", 1);
 }
 
+export interface JsonOutputOptions {
+  compact?: boolean;
+  detailed?: boolean;
+  durationMs?: number;
+  timestamp?: string;
+}
+
+export interface MigrationHealthChecksSummary {
+  databaseUrlConfigured: boolean;
+  schemaValid: boolean | null;
+  migrationsSynced: boolean | null;
+  driftFree: boolean | null;
+}
+
+export interface DetailedMigrationHealthJson extends MigrationHealthStatus {
+  timestamp: string;
+  durationMs: number;
+  checks: MigrationHealthChecksSummary;
+}
+
+export function summarizeHealthChecks(statusCode: MigrationHealthStatusCode): MigrationHealthChecksSummary {
+  switch (statusCode) {
+    case "missing_database_url":
+      return { databaseUrlConfigured: false, schemaValid: null, migrationsSynced: null, driftFree: null };
+    case "schema_invalid":
+      return { databaseUrlConfigured: true, schemaValid: false, migrationsSynced: null, driftFree: null };
+    case "connection_error":
+      return { databaseUrlConfigured: true, schemaValid: true, migrationsSynced: null, driftFree: null };
+    case "pending_migrations":
+    case "failed_migration":
+    case "invalid_migration_files":
+    case "history_diverged":
+      return { databaseUrlConfigured: true, schemaValid: true, migrationsSynced: false, driftFree: null };
+    case "schema_drift":
+    case "drift_check_error":
+      return { databaseUrlConfigured: true, schemaValid: true, migrationsSynced: true, driftFree: false };
+    case "synced":
+      return { databaseUrlConfigured: true, schemaValid: true, migrationsSynced: true, driftFree: true };
+  }
+}
+
+export function formatHealthJson(
+  status: MigrationHealthStatus,
+  options?: JsonOutputOptions
+): string {
+  const payload: MigrationHealthStatus | DetailedMigrationHealthJson = options?.detailed
+    ? {
+        ...status,
+        timestamp: options.timestamp ?? new Date().toISOString(),
+        durationMs: options.durationMs ?? 0,
+        checks: summarizeHealthChecks(status.statusCode),
+      }
+    : status;
+  return options?.compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+}
+
+function parseJsonCliFlags(args: readonly string[]): {
+  useJson: boolean;
+  compact: boolean;
+  detailed: boolean;
+} {
+  let useJson = false;
+  let compact = args.includes("--compact");
+  const detailed = args.includes("--detailed") || args.includes("--json-detailed");
+
+  if (detailed) {
+    useJson = true;
+  }
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--json" || arg === "--json=pretty") {
+      useJson = true;
+    } else if (arg === "--json=compact") {
+      useJson = true;
+      compact = true;
+    } else if (arg === "--format=json" || (arg === "--format" && args[i + 1] === "json")) {
+      useJson = true;
+    }
+  }
+
+  return { useJson, compact, detailed };
+}
+
 /** Testable CLI adapter retained for the existing migration-health script. */
 export function runMigrationHealthCli(
   args: readonly string[],
@@ -648,8 +732,19 @@ export function runMigrationHealthCli(
       ? { connectionRetries: cliRetries }
       : {}),
   };
+  const startedAt = Date.now();
   const result = checkMigrationHealth(mergedOptions);
-  log(args.includes("--json") ? JSON.stringify(result, null, 2) : formatHealthReport(result));
+  const durationMs = Date.now() - startedAt;
+  const jsonFlags = parseJsonCliFlags(args);
+  log(
+    jsonFlags.useJson
+      ? formatHealthJson(result, {
+          compact: jsonFlags.compact,
+          detailed: jsonFlags.detailed,
+          durationMs,
+        })
+      : formatHealthReport(result)
+  );
   const exitCode = result.healthy ? 0 : 1;
   if (exitCode !== 0) exit(exitCode);
   return exitCode;

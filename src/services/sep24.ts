@@ -40,11 +40,17 @@ import crypto from "node:crypto";
 import type { AnchorSession } from "@prisma/client";
 import { config } from "../config";
 import { prisma } from "../db";
+import { ErrorCode, Errors } from "../errors";
+import { validateAmount } from "../lib/money";
 import {
+  DEFAULT_SEP24_DEPOSIT_LIMITS,
+  parseSep24DepositLimitsConfig,
   sep24CallbackSchema,
+  sep24DepositLimitCheckSchema,
   validateSep24DepositRequest,
   validateSep24WithdrawalRequest,
   type Sep24Callback,
+  type Sep24DepositAssetLimits,
 } from "../schemas/sep24";
 import { audit, logActionTx } from "./audit";
 import { AuditAction } from "./audit-actions";
@@ -499,6 +505,173 @@ export async function trackSep24TransactionStatus(
   }
 }
 
+// ─── Interactive deposit amount limits (#1326) ───────────────────────────────
+
+export type Sep24DepositLimitViolationReason = "below_minimum" | "above_maximum";
+
+export type Sep24DepositLimitCheckResult =
+  | {
+      valid: true;
+      assetCode: string;
+      amount: string;
+      limits: Sep24DepositAssetLimits | null;
+    }
+  | {
+      valid: false;
+      reason: Sep24DepositLimitViolationReason;
+      code:
+        | typeof ErrorCode.DEPOSIT_AMOUNT_BELOW_MINIMUM
+        | typeof ErrorCode.DEPOSIT_AMOUNT_ABOVE_MAXIMUM;
+      message: string;
+      assetCode: string;
+      amount: string;
+      limits: Sep24DepositAssetLimits;
+    };
+
+/**
+ * Resolve configured SEP-24 deposit min/max limits for an asset code.
+ * Precedence: explicit `overrides` -> `config.SEP24_DEPOSIT_LIMITS` -> `DEFAULT_SEP24_DEPOSIT_LIMITS`.
+ */
+export function getSep24DepositLimits(
+  assetCode: string,
+  overrides?: Readonly<Record<string, Sep24DepositAssetLimits>>
+): Sep24DepositAssetLimits | null {
+  const normalized = assetCode.trim().toUpperCase();
+  if (!normalized) return null;
+
+  if (overrides && overrides[normalized]) {
+    return overrides[normalized];
+  }
+
+  const configured = parseSep24DepositLimitsConfig(config.SEP24_DEPOSIT_LIMITS);
+  if (configured[normalized]) {
+    return configured[normalized];
+  }
+
+  return DEFAULT_SEP24_DEPOSIT_LIMITS[normalized] ?? null;
+}
+
+/**
+ * Validate a SEP-24 deposit amount against configured per-asset limits using
+ * exact BigInt stroop comparisons (never floating-point arithmetic).
+ */
+export function checkSep24DepositAmountLimits(params: {
+  assetCode: string;
+  amount: string;
+  limits?: Readonly<Record<string, Sep24DepositAssetLimits>>;
+}): Sep24DepositLimitCheckResult {
+  const parsed = sep24DepositLimitCheckSchema.parse({
+    assetCode: params.assetCode,
+    amount: params.amount,
+  });
+
+  const limits = getSep24DepositLimits(parsed.assetCode, params.limits);
+  if (!limits) {
+    return {
+      valid: true,
+      assetCode: parsed.assetCode,
+      amount: parsed.amount,
+      limits: null,
+    };
+  }
+
+  const amountVal = validateAmount(parsed.amount);
+  const minVal = validateAmount(limits.minAmount);
+  const maxVal = validateAmount(limits.maxAmount);
+  if (!amountVal.ok || !minVal.ok || !maxVal.ok) {
+    return {
+      valid: true,
+      assetCode: parsed.assetCode,
+      amount: parsed.amount,
+      limits,
+    };
+  }
+
+  if (amountVal.value.stroops < minVal.value.stroops) {
+    return {
+      valid: false,
+      reason: "below_minimum",
+      code: ErrorCode.DEPOSIT_AMOUNT_BELOW_MINIMUM,
+      message: `Deposit amount ${parsed.amount} ${parsed.assetCode} is below the minimum limit of ${limits.minAmount} ${parsed.assetCode}`,
+      assetCode: parsed.assetCode,
+      amount: parsed.amount,
+      limits,
+    };
+  }
+
+  if (amountVal.value.stroops > maxVal.value.stroops) {
+    return {
+      valid: false,
+      reason: "above_maximum",
+      code: ErrorCode.DEPOSIT_AMOUNT_ABOVE_MAXIMUM,
+      message: `Deposit amount ${parsed.amount} ${parsed.assetCode} exceeds the maximum limit of ${limits.maxAmount} ${parsed.assetCode}`,
+      assetCode: parsed.assetCode,
+      amount: parsed.amount,
+      limits,
+    };
+  }
+
+  return {
+    valid: true,
+    assetCode: parsed.assetCode,
+    amount: parsed.amount,
+    limits,
+  };
+}
+
+/**
+ * Enforce configured SEP-24 interactive deposit limits for a deposit request.
+ *
+ * On rejection, records a durable failure audit entry via `logActionTx` and
+ * throws a structured 400 `AppError` carrying the asset, requested amount,
+ * configured bounds, and violated boundary so clients receive an actionable
+ * JSON error before any anchor network I/O is attempted.
+ */
+export async function enforceSep24DepositLimits(params: {
+  assetCode: string;
+  amount: string;
+  actor: Sep24FlowActor;
+  correlationId?: string | null;
+  limits?: Readonly<Record<string, Sep24DepositAssetLimits>>;
+}): Promise<void> {
+  const result = checkSep24DepositAmountLimits({
+    assetCode: params.assetCode,
+    amount: params.amount,
+    limits: params.limits,
+  });
+
+  if (result.valid) return;
+
+  await prisma.$transaction(async (tx) => {
+    await logActionTx(tx, {
+      actorId: params.actor.id,
+      actorType: "user",
+      actorPublicKey: params.actor.stellarPublicKey,
+      correlationId: params.correlationId ?? null,
+      action: AuditAction.ANCHOR_DEPOSIT_FAILED,
+      resourceType: "anchor_session",
+      resourceId: `deposit_limit:${result.assetCode}`,
+      outcome: "failure",
+      metadata: {
+        kind: "deposit",
+        reason: result.reason,
+        assetCode: result.assetCode,
+        amount: result.amount,
+        minAmount: result.limits.minAmount,
+        maxAmount: result.limits.maxAmount,
+      },
+    });
+  });
+
+  throw Errors.badRequest(result.code, result.message, {
+    assetCode: result.assetCode,
+    amount: result.amount,
+    minAmount: result.limits.minAmount,
+    maxAmount: result.limits.maxAmount,
+    limitType: result.reason === "below_minimum" ? "min" : "max",
+  });
+}
+
 // ─── Interactive deposit / withdrawal initialization ───────────────────────
 
 /** The two SEP-24 interactive flows this service starts. */
@@ -555,6 +728,15 @@ export async function startSep24InteractiveFlow(
       : validateSep24WithdrawalRequest(params.body);
 
   validateAsset(body.assetCode, body.assetIssuer);
+
+  if (kind === "deposit" && body.amount !== undefined) {
+    await enforceSep24DepositLimits({
+      assetCode: body.assetCode,
+      amount: body.amount,
+      actor,
+      correlationId,
+    });
+  }
 
   const toml = await anchorService.getToml(config.ANCHOR_HOME_DOMAIN);
   const challenge = await anchorService.getChallenge(

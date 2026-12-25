@@ -25,6 +25,7 @@ import {
   stellarAmountSchema,
   stellarPublicKeySchema,
 } from "../lib/stellar-validation";
+import { validateAmount } from "../lib/money";
 import { paginationQuerySchema } from "../lib/pagination";
 import {
   SEP24_TRANSACTION_STATUSES,
@@ -586,4 +587,118 @@ export function validateSep24DepositParams(data: unknown): Sep24DepositParams {
 
 export function validateSep24WithdrawParams(data: unknown): Sep24WithdrawParams {
   return sep24WithdrawParamsSchema.parse(data);
+}
+
+// ─── SEP-24 interactive deposit amount limits (#1326) ────────────────────────
+
+/**
+ * Per-asset minimum and maximum bounds for SEP-24 interactive deposit requests.
+ * Both bounds are positive Stellar decimals (at most 7 decimal places) compared
+ * strictly in BigInt stroops so floating-point precision drift cannot occur.
+ */
+export const sep24DepositAssetLimitsSchema = z
+  .object({
+    minAmount: sep24AmountSchema,
+    maxAmount: sep24AmountSchema,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const min = validateAmount(value.minAmount);
+    const max = validateAmount(value.maxAmount);
+    if (min.ok && max.ok && min.value.stroops > max.value.stroops) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["maxAmount"],
+        message: "maxAmount must be greater than or equal to minAmount",
+      });
+    }
+  });
+
+export type Sep24DepositAssetLimits = z.infer<typeof sep24DepositAssetLimitsSchema>;
+
+/**
+ * Default per-asset deposit limits applied when no deployment override is
+ * configured via `SEP24_DEPOSIT_LIMITS`.
+ */
+export const DEFAULT_SEP24_DEPOSIT_LIMITS: Readonly<
+  Record<string, Sep24DepositAssetLimits>
+> = {
+  XLM: { minAmount: "1", maxAmount: "100000" },
+  USDC: { minAmount: "1", maxAmount: "10000" },
+  SRT: { minAmount: "1", maxAmount: "10000" },
+};
+
+/**
+ * Strict Zod schema for validating a SEP-24 deposit limit check payload
+ * (`assetCode` normalized to uppercase + positive 7dp `amount`).
+ */
+export const sep24DepositLimitCheckSchema = z
+  .object({
+    assetCode: sep24AssetCodeSchema,
+    amount: sep24AmountSchema,
+  })
+  .strict();
+
+export type Sep24DepositLimitCheckInput = z.infer<typeof sep24DepositLimitCheckSchema>;
+
+/**
+ * Parse a comma-separated `SEP24_DEPOSIT_LIMITS` config string
+ * (`"XLM:1:100000,USDC:1:10000"`) into validated per-asset limits.
+ * Invalid entries are skipped safely rather than crashing at request time.
+ */
+export function parseSep24DepositLimitsConfig(
+  raw: string
+): Record<string, Sep24DepositAssetLimits> {
+  const result: Record<string, Sep24DepositAssetLimits> = {};
+  if (!raw || !raw.trim()) return result;
+
+  for (const entry of raw.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(":").map((part) => part.trim());
+    if (parts.length !== 3) continue;
+
+    const [rawCode, minAmount, maxAmount] = parts;
+    const codeParsed = sep24AssetCodeSchema.safeParse(rawCode);
+    const limitsParsed = sep24DepositAssetLimitsSchema.safeParse({
+      minAmount,
+      maxAmount,
+    });
+    if (codeParsed.success && limitsParsed.success) {
+      result[codeParsed.data] = limitsParsed.data;
+    }
+  }
+  return result;
+}
+
+/**
+ * Build a Zod schema that validates SEP-24 deposit request parameters
+ * (`assetCode` and `amount`) against configured asset min/max limits (#1326).
+ */
+export function createSep24DepositLimitRequestSchema(
+  limitsMap: Readonly<Record<string, Sep24DepositAssetLimits>> = DEFAULT_SEP24_DEPOSIT_LIMITS
+) {
+  return sep24DepositLimitCheckSchema.superRefine((value, ctx) => {
+    const limits = limitsMap[value.assetCode];
+    if (!limits) return;
+
+    const amount = validateAmount(value.amount);
+    const min = validateAmount(limits.minAmount);
+    const max = validateAmount(limits.maxAmount);
+    if (!amount.ok || !min.ok || !max.ok) return;
+
+    if (amount.value.stroops < min.value.stroops) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["amount"],
+        message: `Deposit amount ${value.amount} ${value.assetCode} is below the minimum limit of ${limits.minAmount} ${value.assetCode}`,
+      });
+    } else if (amount.value.stroops > max.value.stroops) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["amount"],
+        message: `Deposit amount ${value.amount} ${value.assetCode} exceeds the maximum limit of ${limits.maxAmount} ${value.assetCode}`,
+      });
+    }
+  });
 }

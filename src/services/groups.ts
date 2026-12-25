@@ -269,7 +269,6 @@ export async function removeGroupMember(
       action: AuditAction.GROUP_MEMBER_REMOVE,
       metadata: {
         targetUserId,
-        previousRole: target.role,
         removedRole: target.role,
       },
     });

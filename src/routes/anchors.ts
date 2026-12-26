@@ -35,6 +35,7 @@ import {
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 import {
+  sep24AnchorsListValidationMiddleware,
   sep24CallbackSchema,
   sep24DepositValidationMiddleware,
   sep24SessionCompleteValidationMiddleware,
@@ -69,7 +70,7 @@ export default async function anchorRoutes(app: FastifyInstance) {
   app.get(
     "/anchors",
     {
-      preHandler: [app.authenticate],
+      preHandler: [app.authenticate, sep24AnchorsListValidationMiddleware],
       ...pollLimit,
       schema: {
         tags: ["SEP-24"],

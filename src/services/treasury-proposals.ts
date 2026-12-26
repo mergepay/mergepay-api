@@ -147,6 +147,21 @@ const STATUS = {
   rejected: "rejected",
 } as const;
 
+function extractUniqueSignerPublicKeys(
+  signatures: readonly { publicKey?: string | null }[]
+): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const sig of signatures) {
+    const pk = typeof sig.publicKey === "string" ? sig.publicKey.trim() : "";
+    if (pk && !seen.has(pk)) {
+      seen.add(pk);
+      keys.push(pk);
+    }
+  }
+  return keys;
+}
+
 async function persistSubmissionFailure(
   args: {
     proposalId: string;
@@ -170,9 +185,9 @@ async function persistSubmissionFailure(
       proposal.updatedAt?.getTime() !== failure.version?.getTime()
     ) return;
 
-    const signatureCount = Array.isArray(proposal.signatures)
-      ? proposal.signatures.length
-      : 0;
+    const storedSignatures = parseTreasurySignatures(proposal.signatures);
+    const signerPublicKeys = extractUniqueSignerPublicKeys(storedSignatures);
+    const signatureCount = storedSignatures.length;
     await tx.treasuryProposal.update({
       where: { id: proposal.id },
       data: { status: STATUS.failed, failureReason: failure.failureReason },
@@ -186,12 +201,15 @@ async function persistSubmissionFailure(
       proposalId: proposal.id,
       outcome: "failure",
       metadata: {
+        proposalId: proposal.id,
         txHash: proposal.txHash,
+        signerPublicKeys,
         signatureCount,
         threshold: proposal.threshold,
         reason: failure.rejection.code,
         previousStatus: proposal.status,
         status: STATUS.failed,
+        failedAt: new Date().toISOString(),
       },
     });
   });
@@ -876,6 +894,7 @@ export const treasuryProposalsService = {
         stellarTxHash: hash,
       },
     });
+    const signerPublicKeys = extractUniqueSignerPublicKeys(storedSignatures);
     await auditMultisigActionTx(tx, {
       userId: actorUserId,
       groupId: proposal.groupId,
@@ -883,16 +902,20 @@ export const treasuryProposalsService = {
       correlationId: correlationId ?? null,
       action: AuditAction.TREASURY_PROPOSAL_SUBMITTED,
       proposalId: proposal.id,
+      outcome: "success",
       metadata: {
+        proposalId: proposal.id,
         previousStatus: STATUS.submitted,
         status: STATUS.confirmed,
         sourceAccount: baseTx.source,
         // The envelope hash every approval was verified against — the
         // durable link between this row and the submitted transaction.
         txHash: proposal.txHash,
+        stellarTxHash: hash,
+        signerPublicKeys,
         signatureCount: storedSignatures.length,
         threshold: proposal.threshold,
-        stellarTxHash: hash,
+        executedAt: new Date().toISOString(),
       },
     });
     return {

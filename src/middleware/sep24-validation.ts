@@ -8,9 +8,13 @@
 import type { preHandlerHookHandler } from "fastify";
 import { validateRequest } from "./validate-request";
 import {
+  sep24AnchorsListQuerySchema,
   sep24DepositRequestSchema,
-  sep24WithdrawRequestSchema,
   sep24InitQuerySchema,
+  sep24NoParamsSchema,
+  sep24TransactionHistoryQuerySchema,
+  sep24TransactionStatusQuerySchema,
+  sep24WithdrawRequestSchema,
 } from "../validations/sep24";
 
 /**
@@ -29,6 +33,30 @@ export const validateSep24DepositMiddleware: preHandlerHookHandler = validateReq
 export const validateSep24WithdrawMiddleware: preHandlerHookHandler = validateRequest({
   query: sep24InitQuerySchema,
   body: sep24WithdrawRequestSchema,
+});
+
+/**
+ * Validation middleware for SEP-24 single transaction status query (`GET /api/sep24/transaction`) (#1330).
+ */
+export const validateSep24TransactionQueryMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24TransactionStatusQuerySchema,
+});
+
+/**
+ * Validation middleware for SEP-24 deposit/withdrawal transaction list queries (`GET /api/sep24/transactions`) (#1330).
+ */
+export const validateSep24TransactionsQueryMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24TransactionHistoryQuerySchema,
+});
+
+/**
+ * Validation middleware for listing configured SEP-24 anchors (`GET /anchors`) (#1330).
+ */
+export const validateSep24AnchorsListMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24AnchorsListQuerySchema,
 });
 
 /**

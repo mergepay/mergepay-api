@@ -36,10 +36,42 @@ import { dateRangeQueryShape } from "../schemas/common";
 import { signedXdrRequestSchema } from "./stellar-transaction";
 
 /** Language tag accepted by SEP-24 start, read, and callback endpoints. */
-export const sep24LangSchema = z.string().min(2).max(10);
+export const sep24LangSchema = z
+  .string()
+  .min(2, "lang must be at least 2 characters")
+  .max(10, "lang must be at most 10 characters")
+  .regex(
+    /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,6})?$/,
+    "lang must be a valid BCP-47 language tag (e.g. 'en' or 'pt-BR')"
+  );
 
 export const sep24NoParamsSchema = z.object({}).strict();
 export const sep24NoQuerySchema = z.object({}).strict();
+
+/** Strict query schema for `GET /anchors` (no query parameters accepted) (#1330). */
+export const sep24AnchorsListQuerySchema = sep24NoQuerySchema;
+
+export type Sep24AnchorsListQuery = z.infer<typeof sep24AnchorsListQuerySchema>;
+
+/** Safely parse and validate `GET /anchors` query parameters (#1330). */
+export function parseSep24AnchorsListQuery(query: unknown): Sep24AnchorsListQuery {
+  return sep24AnchorsListQuerySchema.parse(query ?? {});
+}
+
+function refineDateRangeBounds(
+  value: { startDate?: string; endDate?: string },
+  ctx: z.RefinementCtx
+): void {
+  if (value.startDate && value.endDate) {
+    if (new Date(value.startDate).getTime() > new Date(value.endDate).getTime()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["endDate"],
+        message: "endDate must be greater than or equal to startDate",
+      });
+    }
+  }
+}
 
 // ─── Callback query-parameter schema ─────────────────────────────────────────
 
@@ -181,23 +213,25 @@ const sep24StatusSchema = z.enum(
   ]
 );
 
-export const sep24TransactionsQuerySchema = paginationQuerySchema.extend({
-  kind: z.enum(["deposit", "withdrawal"]).optional(),
-  asset_code: assetCodeSchema
-    .transform((value) => value.toUpperCase())
-    .optional(),
-  account: stellarPublicKeySchema.optional(),
-  status: sep24StatusSchema.optional(),
-  lang: sep24LangSchema.optional(),
-  no_older_than: z.coerce.date().optional(),
-  paging_id: z
-    .string()
-    .min(1, "paging_id must not be empty")
-    .max(512, "paging_id is too long")
-    .regex(/^[A-Za-z0-9_:=.-]+$/, "paging_id must be an opaque cursor or transaction identifier")
-    .optional(),
-  ...dateRangeQueryShape,
-});
+export const sep24TransactionsQuerySchema = paginationQuerySchema
+  .extend({
+    kind: z.enum(["deposit", "withdrawal"]).optional(),
+    asset_code: assetCodeSchema
+      .transform((value) => value.toUpperCase())
+      .optional(),
+    account: stellarPublicKeySchema.optional(),
+    status: sep24StatusSchema.optional(),
+    lang: sep24LangSchema.optional(),
+    no_older_than: z.coerce.date().optional(),
+    paging_id: z
+      .string()
+      .min(1, "paging_id must not be empty")
+      .max(512, "paging_id is too long")
+      .regex(/^[A-Za-z0-9_:=.-]+$/, "paging_id must be an opaque cursor or transaction identifier")
+      .optional(),
+    ...dateRangeQueryShape,
+  })
+  .superRefine(refineDateRangeBounds);
 
 export type Sep24TransactionsQuery = z.infer<typeof sep24TransactionsQuerySchema>;
 
@@ -217,12 +251,16 @@ export function parseSep24TransactionHistoryQuery(
 }
 
 /** Query for Mergepay's authenticated `GET /anchors/sessions` list. */
-export const anchorSessionListQuerySchema = paginationQuerySchema.extend({
-  kind: z.enum(["deposit", "withdrawal"]).optional(),
-  status: sep24StatusSchema.optional(),
-  assetCode: assetCodeSchema.optional(),
-  ...dateRangeQueryShape,
-});
+export const anchorSessionListQuerySchema = paginationQuerySchema
+  .extend({
+    kind: z.enum(["deposit", "withdrawal"]).optional(),
+    status: sep24StatusSchema.optional(),
+    assetCode: assetCodeSchema
+      .transform((value) => value.toUpperCase())
+      .optional(),
+    ...dateRangeQueryShape,
+  })
+  .superRefine(refineDateRangeBounds);
 
 export type AnchorSessionListQuery = z.infer<typeof anchorSessionListQuerySchema>;
 

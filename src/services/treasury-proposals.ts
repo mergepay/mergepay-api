@@ -55,7 +55,11 @@ import { Errors } from "../errors";
 import { prisma } from "../db";
 import { stellar } from "./stellar";
 import { buildTreasuryPaymentXdr } from "./treasury-stellar";
-import { audit, auditMultisigActionTx } from "./audit";
+import {
+  audit,
+  auditMultisigActionTx,
+  buildTreasuryStateDiff,
+} from "./audit";
 import { AuditAction } from "./audit-actions";
 import { emitEvent, type MergepayEvent } from "./event";
 import {
@@ -192,6 +196,24 @@ async function persistSubmissionFailure(
       where: { id: proposal.id },
       data: { status: STATUS.failed, failureReason: failure.failureReason },
     });
+    const stateDiff = buildTreasuryStateDiff(
+      {
+        status: proposal.status,
+        signatureCount,
+        signerPublicKeys,
+        threshold: proposal.threshold,
+        stellarTxHash: proposal.stellarTxHash ?? null,
+        failureReason: null,
+      },
+      {
+        status: STATUS.failed,
+        signatureCount,
+        signerPublicKeys,
+        threshold: proposal.threshold,
+        stellarTxHash: proposal.stellarTxHash ?? null,
+        failureReason: failure.rejection.code,
+      }
+    );
     await auditMultisigActionTx(tx, {
       userId: args.userId,
       groupId: proposal.groupId,
@@ -210,6 +232,9 @@ async function persistSubmissionFailure(
         previousStatus: proposal.status,
         status: STATUS.failed,
         failedAt: new Date().toISOString(),
+        before: stateDiff.before,
+        after: stateDiff.after,
+        stateDiff,
       },
     });
   });
@@ -317,6 +342,17 @@ export const treasuryProposalsService = {
           expiresAt,
         },
       });
+      const createdExpiresAt = created.expiresAt
+        ? new Date(created.expiresAt).toISOString()
+        : null;
+      const stateDiff = buildTreasuryStateDiff(null, {
+        status: created.status,
+        signatureCount: 0,
+        signerPublicKeys: [],
+        threshold,
+        stellarTxHash: null,
+        expiresAt: createdExpiresAt,
+      });
       await auditMultisigActionTx(tx, {
         userId: params.creatorId,
         groupId: params.groupId,
@@ -325,6 +361,7 @@ export const treasuryProposalsService = {
         action: AuditAction.TREASURY_PROPOSAL_CREATED,
         proposalId: created.id,
         metadata: {
+          proposalId: created.id,
           sourceAccount: treasury.treasuryAccountPublicKey,
           // The hash of the exact unsigned envelope this proposal binds every
           // later approval to. Recorded at creation so the audit trail can be
@@ -335,7 +372,13 @@ export const treasuryProposalsService = {
           assetCode: params.assetCode,
           assetIssuer: params.assetIssuer,
           threshold,
-          expiresAt: created.expiresAt ? new Date(created.expiresAt).toISOString() : null,
+          status: created.status,
+          signatureCount: 0,
+          signerPublicKeys: [],
+          expiresAt: createdExpiresAt,
+          before: stateDiff.before,
+          after: stateDiff.after,
+          stateDiff,
         },
       });
         return created;
@@ -654,6 +697,25 @@ export const treasuryProposalsService = {
 
         // Signature persistence, proposal status, and audit records must
         // commit together. A failed audit write must roll back the mutation.
+        const nextStatus = meetsThreshold ? STATUS.submitted : STATUS.awaitingSignatures;
+        const previousSignerPublicKeys = extractUniqueSignerPublicKeys(stored);
+        const afterSignerPublicKeys = extractUniqueSignerPublicKeys(verified);
+        const signedStateDiff = buildTreasuryStateDiff(
+          {
+            status: proposal.status,
+            signatureCount: stored.length,
+            signerPublicKeys: previousSignerPublicKeys,
+            threshold: proposal.threshold,
+            stellarTxHash: null,
+          },
+          {
+            status: nextStatus,
+            signatureCount: verified.length,
+            signerPublicKeys: afterSignerPublicKeys,
+            threshold: proposal.threshold,
+            stellarTxHash: null,
+          }
+        );
         for (const signature of verified.slice(stored.length)) {
           const pk = signature.publicKey;
           const signerUserId = memberUserIds.get(pk) ?? null;
@@ -672,14 +734,18 @@ export const treasuryProposalsService = {
               proposalId: proposal.id,
               timestamp: signature.signedAt ?? now,
               signerPublicKey: pk,
+              signerPublicKeys: afterSignerPublicKeys,
               previousSignatureCount: stored.length,
               previousStatus: proposal.status,
-              status: meetsThreshold ? STATUS.submitted : STATUS.awaitingSignatures,
+              status: nextStatus,
               // The transaction the signature is bound to — the same hash
               // every approval is verified against.
               txHash: proposal.txHash,
               signatureCount: verified.length,
               threshold: proposal.threshold,
+              before: signedStateDiff.before,
+              after: signedStateDiff.after,
+              stateDiff: signedStateDiff,
             },
           });
           events.push({
@@ -789,9 +855,25 @@ export const treasuryProposalsService = {
           failureReason: reason,
         },
       });
-      const signatureCount = Array.isArray(proposal.signatures)
-        ? proposal.signatures.length
-        : 0;
+      const storedSignatures = parseTreasurySignatures(proposal.signatures);
+      const signatureCount = storedSignatures.length;
+      const signerPublicKeys = extractUniqueSignerPublicKeys(storedSignatures);
+      const stateDiff = buildTreasuryStateDiff(
+        {
+          status: proposal.status,
+          signatureCount,
+          signerPublicKeys,
+          threshold: proposal.threshold,
+          failureReason: proposal.failureReason ?? null,
+        },
+        {
+          status: STATUS.rejected,
+          signatureCount,
+          signerPublicKeys,
+          threshold: proposal.threshold,
+          failureReason: reason,
+        }
+      );
       await auditMultisigActionTx(tx, {
         userId: args.userId,
         actorPublicKey: args.actorPublicKey ?? null,
@@ -801,12 +883,17 @@ export const treasuryProposalsService = {
         action: AuditAction.TREASURY_PROPOSAL_REJECTED,
         outcome: "success",
         metadata: {
+          proposalId: proposal.id,
           txHash: proposal.txHash,
           previousStatus: proposal.status,
           newStatus: STATUS.rejected,
           threshold: proposal.threshold,
           signatureCount,
+          signerPublicKeys,
           ...(reason ? { reason } : {}),
+          before: stateDiff.before,
+          after: stateDiff.after,
+          stateDiff,
         },
       });
       return updated;
@@ -895,6 +982,22 @@ export const treasuryProposalsService = {
       },
     });
     const signerPublicKeys = extractUniqueSignerPublicKeys(storedSignatures);
+    const submitStateDiff = buildTreasuryStateDiff(
+      {
+        status: STATUS.submitted,
+        signatureCount: storedSignatures.length,
+        signerPublicKeys,
+        threshold: proposal.threshold,
+        stellarTxHash: proposal.stellarTxHash ?? null,
+      },
+      {
+        status: STATUS.confirmed,
+        signatureCount: storedSignatures.length,
+        signerPublicKeys,
+        threshold: proposal.threshold,
+        stellarTxHash: hash,
+      }
+    );
     await auditMultisigActionTx(tx, {
       userId: actorUserId,
       groupId: proposal.groupId,
@@ -916,6 +1019,9 @@ export const treasuryProposalsService = {
         signatureCount: storedSignatures.length,
         threshold: proposal.threshold,
         executedAt: new Date().toISOString(),
+        before: submitStateDiff.before,
+        after: submitStateDiff.after,
+        stateDiff: submitStateDiff,
       },
     });
     return {

@@ -6,7 +6,13 @@ import { config } from "../config";
 import { Errors } from "../errors";
 import { requireUser } from "../plugins/auth";
 import { requireMembership, requireAdmin, requireActiveAdmin } from "../services/access";
-import { groupMembership, requireGroupAdmin, requireGroupMember } from "../middleware";
+import {
+  groupMembership,
+  requireGroupAdmin,
+  requireGroupMember,
+  validateMemberRolePatchMiddleware,
+  validateMemberRoleChangeMiddleware,
+} from "../middleware";
 import { validateRequest } from "../middleware/validate-request";
 import { stellar } from "../services/stellar";
 import { inviteCode } from "../services/codes";
@@ -840,7 +846,7 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
       // hook to run after the admin guard regardless of array position.
       preHandler: [
         requireGroupAdmin({ param: "id", active: true }),
-        validateRequest({ params: groupMemberParamsSchema, body: memberRoleSchema }),
+        validateMemberRolePatchMiddleware,
       ],
       schema: {
         tags: ["Groups"],
@@ -987,7 +993,7 @@ req.log.info({ userId: auth.id, groupId: created.id, action: "group.create" }, "
       // instead of being parsed again inside the handler.
       preHandler: [
         requireGroupAdmin({ param: "id", active: true }),
-        validateRequest({ params: groupParamsSchema, body: changeMemberRoleSchema }),
+        validateMemberRoleChangeMiddleware,
       ],
       schema: {
         tags: ["Groups"],

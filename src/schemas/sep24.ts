@@ -16,8 +16,10 @@
  */
 export {
   anchorSessionListQuerySchema,
+  parseSep24AnchorsListQuery,
   sep24AccountSchema,
   sep24AmountSchema,
+  sep24AnchorsListQuerySchema,
   sep24AssetCodeSchema,
   sep24AssetCodeShapeSchema,
   sep24CallbackQuerySchema,
@@ -50,6 +52,7 @@ export {
   sep24WithdrawalRequestBodySchema,
   sep24WithdrawRequestSchema,
   type AnchorSessionListQuery,
+  type Sep24AnchorsListQuery,
   type Sep24CallbackQuery,
   type Sep24CompleteRequest,
   type Sep24DepositAssetLimits,
@@ -74,6 +77,7 @@ import {
   anchorSessionListQuerySchema,
   sep24AccountSchema,
   sep24AmountSchema,
+  sep24AnchorsListQuerySchema,
   sep24AssetCodeShapeSchema,
   sep24CompleteRequestSchema,
   sep24DepositRequestSchema,
@@ -187,6 +191,11 @@ export const sep24SessionStatusValidationMiddleware = validateRequest({
 export const sep24SessionListValidationMiddleware = validateRequest({
   params: sep24NoParamsSchema,
   query: anchorSessionListQuerySchema,
+});
+
+export const sep24AnchorsListValidationMiddleware = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24AnchorsListQuerySchema,
 });
 
 export const sep24SessionCompleteValidationMiddleware = validateRequest({

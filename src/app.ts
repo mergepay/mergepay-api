@@ -33,6 +33,8 @@ import webhookRoutes from "./routes/webhooks";
 import exchangeRateRoutes from "./routes/exchange-rates";
 import userGroupsRoutes from "./routes/user-groups";
 import healthRoutes from "./routes/health";
+import metricsRoutes from "./routes/metrics";
+import { apiMetrics } from "./services/metrics";
 import { getCorrelationId } from "./lib/correlation";
 import { formatErrorResponse } from "./utils/error-response";
 import { buildLoggerOptions, nullLogDestination } from "./lib/logger";
@@ -220,6 +222,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         coerceTypes: false,
       },
     },
+  });
+
+  // Count every inbound request for the admin monitoring metrics endpoint.
+  app.addHook("onRequest", async () => {
+    apiMetrics.recordRequest();
   });
 
   // Responses are private by default; routes may opt into a public cache only
@@ -558,6 +565,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(sep24Routes, { prefix: API_V1_PREFIX });
   await app.register(webhookRoutes, { prefix: API_V1_PREFIX });
   await app.register(exchangeRateRoutes, { prefix: API_V1_PREFIX });
+  await app.register(metricsRoutes, { prefix: API_V1_PREFIX });
 
   return app;
 }

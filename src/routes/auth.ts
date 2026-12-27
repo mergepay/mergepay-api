@@ -16,6 +16,10 @@ import {
 } from "../services/refresh-token";
 import { rateLimited } from "../lib/rate-limit";
 import {
+  sep10ChallengeRateLimit,
+  sep10VerifyRateLimit,
+} from "../middleware/sep10-rate-limit";
+import {
   sep10ChallengeRequestSchema,
   sep10QuerySchema,
   sep10VerifyRequestSchema,
@@ -38,8 +42,8 @@ export default async function authRoutes(app: FastifyInstance) {
   // known to the API.
   // Their separate policy prefixes keep challenge traffic from spending the
   // tighter verification budget.
-  const challengeLimit = rateLimited("authChallenge");
-  const verifyLimit = rateLimited("authVerify");
+  const challengeLimit = sep10ChallengeRateLimit();
+  const verifyLimit = sep10VerifyRateLimit();
   const refreshLimit = rateLimited("authRefresh");
 
   // Every body on this plugin is annotated with `enforce: false`: ajv is left

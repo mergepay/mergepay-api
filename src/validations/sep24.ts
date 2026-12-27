@@ -365,6 +365,60 @@ function hasControlCharacter(value: string): boolean {
 }
 
 /**
+ * Bounded, control-character-free text field for SEP-24 request metadata
+ * (`walletName`, `anchorName`, `dest_extra`, etc.). Rejects CRLF / NUL and
+ * other control characters before any anchor I/O or log persistence (#1324).
+ */
+export function sep24SafeTextSchema(field: string, maxLength: number) {
+  return z
+    .string()
+    .trim()
+    .min(1, `${field} must not be empty`)
+    .max(maxLength, `${field} must be at most ${maxLength} characters`)
+    .refine((value) => !hasControlCharacter(value), {
+      message: `${field} must not contain control characters`,
+    });
+}
+
+/**
+ * Strict HTTP/HTTPS URL schema for SEP-24 wallet callback/home URLs (#1324).
+ * Rejects non-HTTP(S) schemes such as `javascript:`, `data:`, `file:`, or `ftp:`.
+ */
+export const sep24HttpUrlSchema = z
+  .string()
+  .trim()
+  .url("must be a valid HTTP or HTTPS URL")
+  .max(2048, "URL must be at most 2048 characters")
+  .refine((value) => !hasControlCharacter(value), {
+    message: "URL must not contain control characters",
+  })
+  .refine(
+    (value) => {
+      try {
+        const protocol = new URL(value).protocol;
+        return protocol === "http:" || protocol === "https:";
+      } catch {
+        return false;
+      }
+    },
+    { message: "URL must use http or https protocol" }
+  );
+
+/**
+ * Build a strict Zod schema that validates a SEP-24 asset code shape,
+ * normalizes it to uppercase, and verifies membership in an explicit allow-list
+ * of supported assets (#1324).
+ */
+export function createSep24SupportedAssetSchema(
+  supportedAssets: readonly string[]
+) {
+  const allowed = new Set(supportedAssets.map((code) => code.toUpperCase()));
+  return sep24AssetCodeSchema.refine((code) => allowed.has(code), {
+    message: `Unsupported asset code. Supported assets: ${[...allowed].join(", ")}`,
+  });
+}
+
+/**
  * SEP-24 memo. The shape is only bounded here; the value is checked against
  * its `memoType` (text / id / hash) by `refineMemoValue` once both are known.
  */
@@ -503,8 +557,8 @@ const sharedFields = {
   to: sep24AccountSchema.optional(),
   memo: sep24MemoSchema,
   memoType: sep24MemoTypeSchema.optional(),
-  walletName: z.string().trim().min(1).max(120).optional(),
-  anchorName: z.string().max(64).optional(),
+  walletName: sep24SafeTextSchema("walletName", 120).optional(),
+  anchorName: sep24SafeTextSchema("anchorName", 64).optional(),
   refundAddress: sep24AccountSchema.optional(),
   refundMemo: sep24MemoSchema,
   refundMemoType: sep24MemoTypeSchema.optional(),
@@ -594,10 +648,21 @@ export const sep24WithdrawalParamsSchema = z
   .object({ id: sep24OpaqueIdSchema })
   .strict();
 
+/** Strict query schemas for Mergepay's `/withdraw` and `/withdraw/:id/confirm` routes (#1324). */
+export const sep24WithdrawalCreateQuerySchema = sep24InitQuerySchema;
+export const sep24WithdrawalConfirmQuerySchema = sep24SessionQuerySchema;
+export const sep24WithdrawalConfirmParamsSchema = sep24WithdrawalParamsSchema;
+
 export type Sep24WithdrawalRequestBody = z.infer<
   typeof sep24WithdrawalRequestBodySchema
 >;
 export type Sep24WithdrawalParams = z.infer<typeof sep24WithdrawalParamsSchema>;
+export type Sep24WithdrawalCreateQuery = z.infer<
+  typeof sep24WithdrawalCreateQuerySchema
+>;
+export type Sep24WithdrawalConfirmQuery = z.infer<
+  typeof sep24WithdrawalConfirmQuerySchema
+>;
 
 
 /**

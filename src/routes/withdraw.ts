@@ -17,14 +17,17 @@ import { auditTx } from "../services/audit";
 import { AuditAction } from "../services/audit-actions";
 import { applyWithdrawalTransition } from "../services/withdrawal-status";
 import { isPositive } from "../services/money";
-import { validateRequest } from "../middleware/validate-request";
 import {
+  sep24InitQuerySchema,
   sep24SessionQuerySchema,
-  sep24WithdrawalParamsSchema,
   sep24WithdrawalRequestBodySchema,
   type Sep24WithdrawalRequestBody,
 } from "../validations/sep24";
-import { sep24WithdrawalStatusValidationMiddleware } from "../schemas/sep24";
+import {
+  sep24WithdrawalConfirmValidationMiddleware,
+  sep24WithdrawalCreateValidationMiddleware,
+  sep24WithdrawalStatusValidationMiddleware,
+} from "../schemas/sep24";
 import {
   signedXdrRequestSchema,
   type SignedXdrRequest,
@@ -51,19 +54,33 @@ function units(value: string): bigint {
   );
 }
 
-function serializeWithdrawal(withdrawal: any) {
+interface WithdrawalRecord {
+  id: string;
+  userId?: string;
+  amount?: { toString(): string } | string;
+  assetCode?: string;
+  memo?: string | null;
+  anchorTxId?: string | null;
+  interactiveUrl?: string | null;
+  status: string;
+  failureReason?: string | null;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+function serializeWithdrawal(withdrawal: WithdrawalRecord) {
   return {
     id: withdrawal.id,
     userId: withdrawal.userId,
-    amount: withdrawal.amount.toString(),
+    amount: withdrawal.amount?.toString(),
     assetCode: withdrawal.assetCode,
     memo: withdrawal.memo ?? null,
     anchorTxId: withdrawal.anchorTxId ?? null,
     interactiveUrl: withdrawal.interactiveUrl ?? null,
     status: withdrawal.status,
     failureReason: withdrawal.failureReason ?? null,
-    createdAt: withdrawal.createdAt.toISOString(),
-    updatedAt: withdrawal.updatedAt.toISOString(),
+    createdAt: withdrawal.createdAt?.toISOString(),
+    updatedAt: withdrawal.updatedAt?.toISOString(),
   };
 }
 
@@ -88,7 +105,7 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
     {
       preHandler: [
         app.authenticate,
-        validateRequest({ body: sep24WithdrawalRequestBodySchema }),
+        sep24WithdrawalCreateValidationMiddleware,
       ],
       ...rateLimited("anchorInit"),
       schema: {
@@ -100,6 +117,7 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
         // with the rules stripped: the middleware is the validator, so a
         // rejection arrives in the documented VALIDATION_ERROR envelope with
         // `issues`.
+        querystring: openApiBody(sep24InitQuerySchema, { enforce: false }),
         body: openApiBody(sep24WithdrawalRequestBodySchema, { enforce: false }),
         response: {
           ...openApiEnvelope("withdrawal"),
@@ -118,7 +136,7 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
         "Amount must be a positive decimal"
       );
     }
-    if (!SUPPORTED_ASSET_CODES.includes(body.assetCode as any)) {
+    if (!(SUPPORTED_ASSET_CODES as readonly string[]).includes(body.assetCode)) {
       throw Errors.badRequest(
         "unsupported_asset",
         `Unsupported asset code "${body.assetCode}"`
@@ -191,10 +209,7 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
     {
       preHandler: [
         app.authenticate,
-        validateRequest({
-          params: sep24WithdrawalParamsSchema,
-          body: signedXdrRequestSchema,
-        }),
+        sep24WithdrawalConfirmValidationMiddleware,
       ],
       ...rateLimited("settlementConfirm"),
       schema: {
@@ -203,6 +218,7 @@ export default async function withdrawalRoutes(app: FastifyInstance) {
         description:
           "Exchanges the caller's signed SEP-10 challenge XDR for an anchor token, starts the interactive withdrawal, and moves the record from `pending` to `processing`. The token is stored with the transition so the worker can keep polling the anchor if the callback never arrives. Repeating the call once the record has advanced is idempotent.",
         params: openApiIdParams(),
+        querystring: openApiBody(sep24SessionQuerySchema, { enforce: false }),
         // Unenforced, like the initiation body above: the validation preHandler
         // is the validator, and it is what names `signedXdr` in the response.
         body: openApiBody(signedXdrRequestSchema, { enforce: false }),

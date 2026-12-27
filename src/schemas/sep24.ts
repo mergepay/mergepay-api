@@ -29,8 +29,10 @@ export {
   sep24DepositRequestSchema,
   DEFAULT_SEP24_DEPOSIT_LIMITS,
   createSep24DepositLimitRequestSchema,
+  createSep24SupportedAssetSchema,
   parseSep24DepositLimitsConfig,
   sep24ExtraMetadataSchema,
+  sep24HttpUrlSchema,
   sep24InitQuerySchema,
   sep24InteractiveRequestSchema,
   sep24LangSchema,
@@ -39,6 +41,7 @@ export {
   sep24NoParamsSchema,
   sep24NoQuerySchema,
   sep24OpaqueIdSchema,
+  sep24SafeTextSchema,
   sep24SessionParamsSchema,
   sep24SessionQuerySchema,
   sep24StellarTransactionHashSchema,
@@ -48,6 +51,9 @@ export {
   sep24TransactionQuerySchema,
   sep24TransactionStatusQuerySchema,
   sep24TransactionsQuerySchema,
+  sep24WithdrawalConfirmParamsSchema,
+  sep24WithdrawalConfirmQuerySchema,
+  sep24WithdrawalCreateQuerySchema,
   sep24WithdrawalParamsSchema,
   sep24WithdrawalRequestBodySchema,
   sep24WithdrawRequestSchema,
@@ -66,6 +72,8 @@ export {
   type Sep24TransactionQuery,
   type Sep24TransactionStatusQuery,
   type Sep24TransactionsQuery,
+  type Sep24WithdrawalConfirmQuery,
+  type Sep24WithdrawalCreateQuery,
   type Sep24WithdrawalParams,
   type Sep24WithdrawalRequestBody,
   type Sep24WithdrawRequest,
@@ -73,6 +81,7 @@ export {
 
 import { z } from "zod";
 import { validateRequest } from "../middleware/validate-request";
+import { signedXdrRequestSchema } from "../validations/stellar-transaction";
 import {
   anchorSessionListQuerySchema,
   sep24AccountSchema,
@@ -82,18 +91,21 @@ import {
   sep24CompleteRequestSchema,
   sep24DepositRequestSchema,
   sep24WithdrawRequestSchema,
+  sep24HttpUrlSchema,
   sep24InitQuerySchema,
   sep24LangSchema,
   sep24MemoSchema,
   sep24MemoTypeSchema,
   sep24MemoValueMessage,
   sep24NoParamsSchema,
+  sep24SafeTextSchema,
   sep24SessionParamsSchema,
   sep24SessionQuerySchema,
   sep24StellarTransactionHashSchema,
   sep24TransactionHistoryQuerySchema,
   sep24TransactionStatusQuerySchema,
   sep24WithdrawalParamsSchema,
+  sep24WithdrawalRequestBodySchema,
 } from "../validations/sep24";
 
 /**
@@ -138,6 +150,7 @@ function addWireAliasConflicts(
  * as the standard `400 VALIDATION_ERROR` envelope with `details` and `issues`.
  */
 export const validateSep24Deposit = validateRequest({
+  params: sep24NoParamsSchema,
   query: sep24InitQuerySchema,
   body: sep24DepositRequestSchema,
 });
@@ -150,6 +163,7 @@ export const validateSep24Deposit = validateRequest({
  * additionally requires the amount being settled.
  */
 export const validateSep24Withdraw = validateRequest({
+  params: sep24NoParamsSchema,
   query: sep24InitQuerySchema,
   body: sep24WithdrawRequestSchema,
 });
@@ -207,6 +221,26 @@ export const sep24SessionCompleteValidationMiddleware = validateRequest({
 export const sep24WithdrawalStatusValidationMiddleware = validateRequest({
   params: sep24WithdrawalParamsSchema,
   query: sep24SessionQuerySchema,
+});
+
+/**
+ * Strict validation middleware for `POST /withdraw` (#1324).
+ * Rejects unexpected path/query parameters and validates withdrawal body shape.
+ */
+export const sep24WithdrawalCreateValidationMiddleware = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24InitQuerySchema,
+  body: sep24WithdrawalRequestBodySchema,
+});
+
+/**
+ * Strict validation middleware for `POST /withdraw/:id/confirm` (#1324).
+ * Validates path `:id`, optional `lang` query, and signed SEP-10 XDR body.
+ */
+export const sep24WithdrawalConfirmValidationMiddleware = validateRequest({
+  params: sep24WithdrawalParamsSchema,
+  query: sep24SessionQuerySchema,
+  body: signedXdrRequestSchema,
 });
 
 /**
@@ -288,10 +322,6 @@ export const sep24DepositInitiationSchema = z.object({
   body: sep24DepositRequestSchema,
 });
 
-const SEP24_INIT_MEMO_TEXT_MAX_BYTES = 28;
-const SEP24_INIT_MEMO_ID_MAX = 18446744073709551615n;
-const SEP24_INIT_MEMO_HASH_RE = /^[A-Za-z0-9+/]{43}=$/;
-
 /**
  * Strict Zod schema for SEP-24 deposit initiate wire payloads (#1290).
  *
@@ -332,30 +362,12 @@ export const sep24DepositInitiateSchema = z
       });
     }
     if (data.memo && data.memo_type) {
-      if (data.memo_type === "text") {
-        if (Buffer.byteLength(data.memo, "utf8") > SEP24_INIT_MEMO_TEXT_MAX_BYTES) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ["memo"],
-            message: `memo must be at most ${SEP24_INIT_MEMO_TEXT_MAX_BYTES} UTF-8 bytes for memo_type "text"`,
-          });
-        }
-      } else if (data.memo_type === "id") {
-        if (!/^\d{1,20}$/.test(data.memo) || BigInt(data.memo) > SEP24_INIT_MEMO_ID_MAX) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ["memo"],
-            message: 'memo must be an unsigned 64-bit integer for memo_type "id"',
-          });
-        }
-      } else if (
-        !SEP24_INIT_MEMO_HASH_RE.test(data.memo) ||
-        Buffer.from(data.memo, "base64").length !== 32
-      ) {
+      const memoIssue = sep24MemoValueMessage(data.memo, data.memo_type, "memo");
+      if (memoIssue) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["memo"],
-          message: 'memo must be a base64-encoded 32-byte value for memo_type "hash"',
+          message: memoIssue,
         });
       }
     }
@@ -420,10 +432,10 @@ const sep24DepositWireParamsSchema = z
     memo_type: sep24MemoTypeSchema.optional(),
     memoType: sep24MemoTypeSchema.optional(),
     lang: sep24LangSchema.optional(),
-    wallet_name: z.string().max(255).optional(),
-    walletName: z.string().max(255).optional(),
-    wallet_url: z.string().url().max(2048).optional(),
-    walletUrl: z.string().url().max(2048).optional(),
+    wallet_name: sep24SafeTextSchema("wallet_name", 255).optional(),
+    walletName: sep24SafeTextSchema("walletName", 255).optional(),
+    wallet_url: sep24HttpUrlSchema.optional(),
+    walletUrl: sep24HttpUrlSchema.optional(),
     claimable_balance_supported: z.union([z.boolean(), z.enum(["true", "false"])]).optional(),
     asset_issuer: sep24AccountSchema.nullable().optional(),
     assetIssuer: sep24AccountSchema.nullable().optional(),
@@ -501,15 +513,15 @@ const sep24WithdrawWireParamsSchema = z
     account: sep24AccountSchema.optional(),
     amount: sep24AmountSchema.optional(),
     dest: sep24AccountSchema.optional(),
-    dest_extra: z.string().max(255).optional(),
+    dest_extra: sep24SafeTextSchema("dest_extra", 255).optional(),
     memo: sep24MemoSchema.optional(),
     memo_type: sep24MemoTypeSchema.optional(),
     memoType: sep24MemoTypeSchema.optional(),
     lang: sep24LangSchema.optional(),
-    wallet_name: z.string().max(255).optional(),
-    walletName: z.string().max(255).optional(),
-    wallet_url: z.string().url().max(2048).optional(),
-    walletUrl: z.string().url().max(2048).optional(),
+    wallet_name: sep24SafeTextSchema("wallet_name", 255).optional(),
+    walletName: sep24SafeTextSchema("walletName", 255).optional(),
+    wallet_url: sep24HttpUrlSchema.optional(),
+    walletUrl: sep24HttpUrlSchema.optional(),
     asset_issuer: sep24AccountSchema.nullable().optional(),
     assetIssuer: sep24AccountSchema.nullable().optional(),
   })

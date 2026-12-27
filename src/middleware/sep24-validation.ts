@@ -12,27 +12,51 @@ import {
   sep24DepositRequestSchema,
   sep24InitQuerySchema,
   sep24NoParamsSchema,
+  sep24SessionQuerySchema,
   sep24TransactionHistoryQuerySchema,
   sep24TransactionStatusQuerySchema,
+  sep24WithdrawalParamsSchema,
+  sep24WithdrawalRequestBodySchema,
   sep24WithdrawRequestSchema,
 } from "../validations/sep24";
+import { signedXdrRequestSchema } from "../validations/stellar-transaction";
 
 /**
  * Validation middleware for SEP-24 deposit endpoints.
- * Validates optional init query parameters and strict deposit request body.
+ * Validates empty path params, optional init query parameters, and strict deposit request body.
  */
 export const validateSep24DepositMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24NoParamsSchema,
   query: sep24InitQuerySchema,
   body: sep24DepositRequestSchema,
 });
 
 /**
  * Validation middleware for SEP-24 withdrawal endpoints.
- * Validates optional init query parameters and strict withdrawal request body (with required amount).
+ * Validates empty path params, optional init query parameters, and strict withdrawal request body (with required amount).
  */
 export const validateSep24WithdrawMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24NoParamsSchema,
   query: sep24InitQuerySchema,
   body: sep24WithdrawRequestSchema,
+});
+
+/**
+ * Validation middleware for `POST /withdraw` (#1324).
+ */
+export const validateSep24WithdrawalCreateMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24NoParamsSchema,
+  query: sep24InitQuerySchema,
+  body: sep24WithdrawalRequestBodySchema,
+});
+
+/**
+ * Validation middleware for `POST /withdraw/:id/confirm` (#1324).
+ */
+export const validateSep24WithdrawalConfirmMiddleware: preHandlerHookHandler = validateRequest({
+  params: sep24WithdrawalParamsSchema,
+  query: sep24SessionQuerySchema,
+  body: signedXdrRequestSchema,
 });
 
 /**

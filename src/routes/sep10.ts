@@ -29,7 +29,10 @@ import {
   validateSep10VerifyHook,
 } from "../validations/sep10";
 import { openApiBody, openApiErrorResponses, openApiResponse } from "../lib/openapi";
-import { rateLimited } from "../lib/rate-limit";
+import {
+  sep10ChallengeRateLimit,
+  sep10VerifyRateLimit,
+} from "../middleware/sep10-rate-limit";
 
 export {
   validateSep10ChallengeHook,
@@ -37,8 +40,8 @@ export {
 };
 
 export default async function sep10Routes(app: FastifyInstance) {
-  const challengeLimit = rateLimited("authChallenge");
-  const verifyLimit = rateLimited("authVerify");
+  const challengeLimit = sep10ChallengeRateLimit();
+  const verifyLimit = sep10VerifyRateLimit();
 
   // GET /sep10/challenge with preHandler query validation
   app.get(

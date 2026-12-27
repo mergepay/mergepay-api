@@ -82,6 +82,21 @@ export const STATUS = {
   rejected: "REJECTED",
 } as const;
 
+function extractUniqueSignerKeys(
+  signatures: readonly { signerPublicKey?: string | null }[]
+): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const sig of signatures) {
+    const pk = typeof sig.signerPublicKey === "string" ? sig.signerPublicKey.trim() : "";
+    if (pk && !seen.has(pk)) {
+      seen.add(pk);
+      keys.push(pk);
+    }
+  }
+  return keys;
+}
+
 export interface CreateTxProposalParams {
   groupId: string;
   creatorId: string;
@@ -137,12 +152,13 @@ async function persistSubmissionFailure(
 
     const signatures = await db.treasurySignature.findMany({
       where: { proposalId: proposal.id },
-      select: { weight: true },
+      select: { weight: true, signerPublicKey: true },
     });
     const totalWeight = signatures.reduce(
       (sum, signature) => sum + (signature.weight ?? 0),
       0
     );
+    const signerPublicKeys = extractUniqueSignerKeys(signatures);
 
     await db.treasuryTxProposal.update({
       where: { id: proposal.id },
@@ -158,12 +174,17 @@ async function persistSubmissionFailure(
       action: AuditAction.TREASURY_TX_PROPOSAL_FAILED,
       outcome: "failure",
       metadata: {
+        proposalId: proposal.id,
+        sourceAccount: proposal.sourceAccount,
         reason: failure.rejection.code,
         previousStatus: proposal.status,
         status: STATUS.failed,
+        signerPublicKeys,
+        signatureCount: signatures.length,
         totalWeight,
         requiredWeight: proposal.requiredWeight,
         txHash: proposal.txHash,
+        failedAt: new Date().toISOString(),
       },
     });
   });
@@ -585,6 +606,7 @@ export const treasurySignaturesService = {
           };
         }
 
+        const signerPublicKeys = extractUniqueSignerKeys(allSignatures);
         await db.treasuryTxProposal.update({
           where: { id: proposal.id },
           data: { status: STATUS.ready, requiredWeight },
@@ -597,9 +619,14 @@ export const treasurySignaturesService = {
           actorPublicKey,
           correlationId: args.correlationId ?? null,
           action: AuditAction.TREASURY_TX_PROPOSAL_READY,
+          outcome: "success",
           metadata: {
+            proposalId: proposal.id,
+            sourceAccount: proposal.sourceAccount,
             previousStatus: proposal.status,
             status: STATUS.ready,
+            signerPublicKeys,
+            signatureCount: allSignatures.length,
             totalWeight,
             requiredWeight,
             // The envelope hash this threshold decision was made against.
@@ -659,15 +686,21 @@ export const treasurySignaturesService = {
           actorPublicKey,
           correlationId: args.correlationId ?? null,
           action: AuditAction.TREASURY_TX_PROPOSAL_SUBMITTED,
+          outcome: "success",
           metadata: {
+            proposalId: proposal.id,
+            sourceAccount: proposal.sourceAccount,
             previousStatus: STATUS.ready,
             status: STATUS.submitted,
             stellarTxHash: hash,
+            signerPublicKeys,
+            signatureCount: allSignatures.length,
             totalWeight,
             requiredWeight,
             // On-chain hash and envelope hash together: which transaction
             // was broadcast, and which proposal it was collected for.
             txHash: proposal.txHash,
+            executedAt: new Date().toISOString(),
           },
         });
         return {

@@ -11,6 +11,7 @@ import {
   sanitizeAuditMetadata,
 } from "../lib/audit-logger";
 import { isRecord, serializeAuditMetadata } from "../schemas/json-metadata";
+import { isIdempotentReplay } from "./idempotency";
 
 export const MUTATING_HTTP_METHODS: ReadonlySet<string> = new Set([
   "POST",
@@ -42,6 +43,7 @@ export function stateMutationAudit(
 
     try {
       if (!MUTATING_HTTP_METHODS.has(req.method)) return;
+      if (isIdempotentReplay(reply)) return;
 
       const userId = (req.user as { id?: string } | undefined)?.id ?? null;
       const routeUrl = req.routeOptions.url ?? req.url.split("?")[0];

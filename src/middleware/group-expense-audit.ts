@@ -11,6 +11,7 @@ import {
   type AuditOutcome,
 } from "../services/audit";
 import { STATE_CHANGING_METHODS } from "./audit";
+import { isIdempotentReplay } from "./idempotency";
 
 export interface GroupExpenseAuditOptions {
   action: string;
@@ -34,6 +35,7 @@ export function groupExpenseAudit(
     try {
       if (!STATE_CHANGING_METHODS.has(req.method)) return;
       if (reply.statusCode < 200 || reply.statusCode >= 300) return;
+      if (isIdempotentReplay(reply)) return;
 
       const params = req.params as Record<string, string | undefined> | undefined;
       const groupId =

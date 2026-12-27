@@ -10,6 +10,7 @@ import type { FastifyReply, FastifyRequest, onResponseHookHandler } from "fastif
 import { auditGroupAdminAction } from "../services/audit";
 import { STATE_CHANGING_METHODS } from "./audit";
 import { sanitizeAuditMetadata } from "../lib/audit-logger";
+import { isIdempotentReplay } from "./idempotency";
 
 export interface GroupAdminAuditOptions {
   action: string;
@@ -37,6 +38,7 @@ export function groupAdminAudit(
     try {
       if (!STATE_CHANGING_METHODS.has(req.method)) return;
       if (reply.statusCode < 200 || reply.statusCode >= 300) return;
+      if (isIdempotentReplay(reply)) return;
 
       const actorId = req.user?.id;
       if (!actorId) return;

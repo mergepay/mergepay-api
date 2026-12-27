@@ -38,6 +38,7 @@ import {
   type AuditActorType,
   type AuditOutcome,
 } from "../services/audit";
+import { isIdempotentReplay } from "./idempotency";
 
 /** HTTP methods that can change state. Reads never reach the writer. */
 export const STATE_CHANGING_METHODS: ReadonlySet<string> = new Set([
@@ -103,6 +104,7 @@ export function auditTrail(
     try {
       if (!STATE_CHANGING_METHODS.has(req.method)) return;
       if (reply.statusCode < 200 || reply.statusCode >= 300) return;
+      if (isIdempotentReplay(reply)) return;
 
       const actorId = req.user?.id ?? null;
       logAuditTrail({

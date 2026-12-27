@@ -115,6 +115,13 @@ const schema = z.object({
     .positive()
     .default(30 * 24 * 60 * 60 * 1000),
   JWT_AUDIENCE: z.string().default("mergepay-app"),
+  // Optional internal bearer token granting read access to administrative
+  // monitoring endpoints such as GET /api/v1/metrics. When unset, callers
+  // authenticate with an admin SEP-10 JWT instead.
+  ADMIN_METRICS_TOKEN: z
+    .string()
+    .min(16, "ADMIN_METRICS_TOKEN must be at least 16 characters")
+    .optional(),
 
   // Stellar configuration - required. The network name is case-insensitive on
   // input — operators write "TESTNET"/"PUBLIC" from the Stellar docs as often

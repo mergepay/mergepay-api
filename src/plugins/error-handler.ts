@@ -7,6 +7,7 @@ import { toRequestLimitError } from "../lib/request-limits";
 import { toPrismaError } from "../lib/prisma-error";
 import { ProviderError } from "../lib/provider-error";
 import { resolveHorizonFailure } from "../middleware/horizon-error";
+import { apiMetrics, type ValidationErrorSource } from "../services/metrics";
 import { TimeoutError, TransportError, toProviderError } from "../services/timeout";
 
 type RecordValue = Record<string, unknown>;
@@ -353,12 +354,56 @@ export function serializeError(
   return formatResolvedError(resolveError(err), requestId);
 }
 
+function validationErrorSource(err: unknown): ValidationErrorSource {
+  if (err instanceof ZodError) return "zod";
+  const root = asRecord(err);
+  const code = typeof root?.code === "string" ? root.code : undefined;
+  if (code === "FST_ERR_VALIDATION") return "fastify_schema";
+  if (
+    code === "FST_ERR_CTP_EMPTY_JSON_BODY" ||
+    (err instanceof SyntaxError && numeric(root?.statusCode) === 400)
+  ) {
+    return "json_syntax";
+  }
+  return "other";
+}
+
+function firstValidationField(details: unknown): string | undefined {
+  if (!Array.isArray(details) || details.length === 0) return undefined;
+  const first = asRecord(details[0]);
+  if (!first) return undefined;
+  if (typeof first.field === "string" && first.field.trim().length > 0) {
+    return first.field.trim();
+  }
+  if (typeof first.path === "string" && first.path.trim().length > 0) {
+    return first.path.trim();
+  }
+  return undefined;
+}
+
 export const errorHandlerPlugin = fp(async function errorHandlerPlugin(app: FastifyInstance) {
   app.setErrorHandler((err: Error, req: FastifyRequest, reply: FastifyReply) => {
     const requestId = req.id as string;
     const resolved = resolveError(err, {
       bodyLimitBytes: req.routeOptions?.bodyLimit,
     });
+
+    const routeLabel = req.routeOptions?.url || req.url.split("?", 1)[0];
+    if (resolved.code === ErrorCode.RATE_LIMITED) {
+      const exceededPolicy = (
+        req as FastifyRequest & { _exceededRateLimitPolicy?: string }
+      )._exceededRateLimitPolicy;
+      apiMetrics.recordRateLimitBlock({
+        policy: exceededPolicy ?? "global",
+        route: routeLabel,
+      });
+    } else if (resolved.code === ErrorCode.VALIDATION_ERROR) {
+      apiMetrics.recordValidationError({
+        source: validationErrorSource(err),
+        route: routeLabel,
+        field: firstValidationField(resolved.details),
+      });
+    }
 
     for (const [name, value] of Object.entries(resolved.headers ?? {})) {
       reply.header(name, value);

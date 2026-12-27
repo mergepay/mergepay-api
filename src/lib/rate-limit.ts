@@ -373,6 +373,7 @@ export function rateLimited(name: Exclude<RateLimitPolicyName, "global">) {
         hook: policy.hook,
         keyGenerator: policyKeyGenerator(policy),
         onExceeded: (req: any, key: string) => {
+          (req as { _exceededRateLimitPolicy?: string })._exceededRateLimitPolicy = name;
           req.log?.warn?.(
             { key, policy: name, ip: req.ip, route: req.url },
             `Rate limit exceeded for policy ${name}`

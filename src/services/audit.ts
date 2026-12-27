@@ -9,9 +9,12 @@ import { isRecord, serializeAuditMetadata } from "../schemas/json-metadata";
 export {
   MULTISIG_PROPOSAL_AUDIT_ACTIONS,
   assertMultisigAuditRecord,
+  buildTreasuryStateDiff,
   findSensitiveMultisigLeak,
   type MultisigAuditExpectations,
   type PersistedAuditRecordShape,
+  type TreasuryProposalStateDiff,
+  type TreasuryProposalStateSnapshot,
 } from "./audit-multisig-assertions";
 
 /**

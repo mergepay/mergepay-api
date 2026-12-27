@@ -73,6 +73,115 @@ export function findSensitiveMultisigLeak(
   }
   return null;
 }
+export interface TreasuryProposalStateSnapshot {
+  status: string;
+  signatureCount?: number;
+  signerPublicKeys?: string[];
+  threshold?: number;
+  totalWeight?: number;
+  requiredWeight?: number;
+  stellarTxHash?: string | null;
+  failureReason?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface TreasuryProposalStateDiff {
+  before: TreasuryProposalStateSnapshot | null;
+  after: TreasuryProposalStateSnapshot;
+  changedFields: string[];
+}
+
+const ALLOWED_STATE_SNAPSHOT_KEYS: readonly (keyof TreasuryProposalStateSnapshot)[] = [
+  "status",
+  "signatureCount",
+  "signerPublicKeys",
+  "threshold",
+  "totalWeight",
+  "requiredWeight",
+  "stellarTxHash",
+  "failureReason",
+  "expiresAt",
+];
+
+function sanitizeStateSnapshot(
+  snapshot: TreasuryProposalStateSnapshot | null
+): TreasuryProposalStateSnapshot | null {
+  if (!snapshot) return null;
+  const clean: TreasuryProposalStateSnapshot = { status: String(snapshot.status) };
+  if (typeof snapshot.signatureCount === "number") {
+    clean.signatureCount = snapshot.signatureCount;
+  }
+  if (Array.isArray(snapshot.signerPublicKeys)) {
+    const seen = new Set<string>();
+    const keys: string[] = [];
+    for (const key of snapshot.signerPublicKeys) {
+      if (typeof key === "string") {
+        const trimmed = key.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          keys.push(trimmed);
+        }
+      }
+    }
+    clean.signerPublicKeys = keys;
+  }
+  if (typeof snapshot.threshold === "number") {
+    clean.threshold = snapshot.threshold;
+  }
+  if (typeof snapshot.totalWeight === "number") {
+    clean.totalWeight = snapshot.totalWeight;
+  }
+  if (typeof snapshot.requiredWeight === "number") {
+    clean.requiredWeight = snapshot.requiredWeight;
+  }
+  if (snapshot.stellarTxHash !== undefined) {
+    clean.stellarTxHash = snapshot.stellarTxHash ?? null;
+  }
+  if (snapshot.failureReason !== undefined) {
+    clean.failureReason = snapshot.failureReason ?? null;
+  }
+  if (snapshot.expiresAt !== undefined) {
+    clean.expiresAt = snapshot.expiresAt ?? null;
+  }
+  return clean;
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, idx) => item === b[idx]);
+  }
+  return false;
+}
+
+/**
+ * Build a strictly whitelisted, secret-free before/after state diff for a
+ * treasury proposal lifecycle transition.
+ */
+export function buildTreasuryStateDiff(
+  before: TreasuryProposalStateSnapshot | null,
+  after: TreasuryProposalStateSnapshot
+): TreasuryProposalStateDiff {
+  const cleanBefore = sanitizeStateSnapshot(before);
+  const cleanAfter = sanitizeStateSnapshot(after) as TreasuryProposalStateSnapshot;
+  const changedFields: string[] = [];
+
+  for (const key of ALLOWED_STATE_SNAPSHOT_KEYS) {
+    const beforeVal = cleanBefore ? cleanBefore[key] : undefined;
+    const afterVal = cleanAfter[key];
+    if (beforeVal === undefined && afterVal === undefined) continue;
+    if (!valuesEqual(beforeVal, afterVal)) {
+      changedFields.push(key);
+    }
+  }
+
+  return {
+    before: cleanBefore,
+    after: cleanAfter,
+    changedFields,
+  };
+}
+
 export interface PersistedAuditRecordShape {
   userId?: string | null;
   groupId?: string | null;
@@ -93,6 +202,7 @@ export interface MultisigAuditExpectations {
   actorPublicKey?: string;
   correlationId?: string;
   requireTxHash?: boolean;
+  requireStateDiff?: boolean;
   forbiddenPayloads?: readonly string[];
 }
 
@@ -183,6 +293,27 @@ export function assertMultisigAuditRecord(
     (typeof meta.txHash !== "string" || meta.txHash.trim().length === 0)
   ) {
     throw new Error("Multisig proposal audit metadata must include non-empty txHash");
+  }
+  if (expectations.requireStateDiff) {
+    const stateDiff =
+      meta.stateDiff && typeof meta.stateDiff === "object"
+        ? (meta.stateDiff as Record<string, unknown>)
+        : null;
+    if (!stateDiff) {
+      throw new Error("Multisig proposal audit metadata must include a structured stateDiff object");
+    }
+    if (!stateDiff.after || typeof stateDiff.after !== "object") {
+      throw new Error("Multisig proposal stateDiff must include an 'after' snapshot");
+    }
+    if (!Array.isArray(stateDiff.changedFields)) {
+      throw new Error("Multisig proposal stateDiff must include a 'changedFields' array");
+    }
+    if (meta.before !== null && (typeof meta.before !== "object" || meta.before === undefined)) {
+      throw new Error("Multisig proposal audit metadata must include 'before' (snapshot or null)");
+    }
+    if (!meta.after || typeof meta.after !== "object") {
+      throw new Error("Multisig proposal audit metadata must include an 'after' snapshot");
+    }
   }
 
   const leak = findSensitiveMultisigLeak(record, expectations.forbiddenPayloads);

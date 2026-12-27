@@ -69,7 +69,7 @@ import {
   assertTreasuryEnvelopePolicy,
   parseTreasuryXdr,
 } from "./treasury-stellar";
-import { auditMultisigActionTx } from "./audit";
+import { auditMultisigActionTx, buildTreasuryStateDiff } from "./audit";
 import { verifyTreasuryProposalSignature } from "./treasury-signature-verification";
 import { verifyMultisigSignatures } from "./treasury-multisig-verification";
 import { AuditAction } from "./audit-actions";
@@ -164,6 +164,26 @@ async function persistSubmissionFailure(
       where: { id: proposal.id },
       data: { status: STATUS.failed, failureReason: failure.failureReason },
     });
+    const stateDiff = buildTreasuryStateDiff(
+      {
+        status: proposal.status,
+        signatureCount: signatures.length,
+        signerPublicKeys,
+        totalWeight,
+        requiredWeight: proposal.requiredWeight,
+        stellarTxHash: proposal.stellarTxHash ?? null,
+        failureReason: null,
+      },
+      {
+        status: STATUS.failed,
+        signatureCount: signatures.length,
+        signerPublicKeys,
+        totalWeight,
+        requiredWeight: proposal.requiredWeight,
+        stellarTxHash: proposal.stellarTxHash ?? null,
+        failureReason: failure.rejection.code,
+      }
+    );
     await auditMultisigActionTx(db, {
       userId: args.userId,
       groupId: proposal.groupId,
@@ -185,6 +205,9 @@ async function persistSubmissionFailure(
         requiredWeight: proposal.requiredWeight,
         txHash: proposal.txHash,
         failedAt: new Date().toISOString(),
+        before: stateDiff.before,
+        after: stateDiff.after,
+        stateDiff,
       },
     });
   });
@@ -255,6 +278,14 @@ export const treasurySignaturesService = {
           status: STATUS.pendingSignatures,
         },
       });
+      const stateDiff = buildTreasuryStateDiff(null, {
+        status: created.status,
+        signatureCount: 0,
+        signerPublicKeys: [],
+        totalWeight: 0,
+        requiredWeight: created.requiredWeight,
+        stellarTxHash: null,
+      });
       await auditMultisigActionTx(db, {
         userId: params.creatorId,
         groupId: params.groupId,
@@ -264,12 +295,19 @@ export const treasurySignaturesService = {
         correlationId: params.correlationId ?? null,
         action: AuditAction.TREASURY_TX_PROPOSAL_CREATED,
         metadata: {
+          proposalId: created.id,
           sourceAccount: created.sourceAccount,
           // Hash of the caller-supplied unsigned envelope; every later
           // signature is verified against it.
           txHash: created.txHash,
           requiredWeight: created.requiredWeight,
+          signatureCount: 0,
+          signerPublicKeys: [],
+          totalWeight: 0,
           status: created.status,
+          before: stateDiff.before,
+          after: stateDiff.after,
+          stateDiff,
         },
       });
       return created;
@@ -337,6 +375,18 @@ export const treasurySignaturesService = {
           failureReason: reason,
         },
       });
+      const rejectStateDiff = buildTreasuryStateDiff(
+        {
+          status: proposal.status,
+          requiredWeight: proposal.requiredWeight,
+          failureReason: proposal.failureReason ?? null,
+        },
+        {
+          status: STATUS.rejected,
+          requiredWeight: proposal.requiredWeight,
+          failureReason: reason,
+        }
+      );
       await auditMultisigActionTx(db, {
         userId: args.userId,
         actorPublicKey: args.actorPublicKey ?? null,
@@ -347,11 +397,15 @@ export const treasurySignaturesService = {
         action: AuditAction.TREASURY_TX_PROPOSAL_REJECTED,
         outcome: "success",
         metadata: {
+          proposalId: proposal.id,
           txHash: proposal.txHash,
           previousStatus: proposal.status,
           newStatus: STATUS.rejected,
           requiredWeight: proposal.requiredWeight,
           ...(reason ? { reason } : {}),
+          before: rejectStateDiff.before,
+          after: rejectStateDiff.after,
+          stateDiff: rejectStateDiff,
         },
       });
       return updated;
@@ -519,6 +573,13 @@ export const treasurySignaturesService = {
           });
         }
 
+        const existingCount = existing.length;
+        const existingWeight = existing.reduce((sum, s) => sum + (s.weight ?? 0), 0);
+        const existingSignerKeys = extractUniqueSignerKeys(existing);
+        let runningWeight = existingWeight;
+        let runningCount = existingCount;
+        let runningSignerKeys = [...existingSignerKeys];
+
         for (const sig of newSignatures) {
           try {
             await db.treasurySignature.create({
@@ -538,6 +599,25 @@ export const treasurySignaturesService = {
             }
             throw e;
           }
+          const beforeSnapshot = {
+            status: proposal.status,
+            signatureCount: runningCount,
+            signerPublicKeys: [...runningSignerKeys],
+            totalWeight: runningWeight,
+            requiredWeight: proposal.requiredWeight,
+          };
+          runningCount += 1;
+          runningWeight += sig.weight;
+          if (!runningSignerKeys.includes(sig.publicKey)) {
+            runningSignerKeys = [...runningSignerKeys, sig.publicKey];
+          }
+          const signStateDiff = buildTreasuryStateDiff(beforeSnapshot, {
+            status: STATUS.pendingSignatures,
+            signatureCount: runningCount,
+            signerPublicKeys: [...runningSignerKeys],
+            totalWeight: runningWeight,
+            requiredWeight: account.thresholds.high,
+          });
           await auditMultisigActionTx(db, {
             userId: sig.userId,
             groupId: proposal.groupId,
@@ -552,12 +632,18 @@ export const treasurySignaturesService = {
               proposalId: proposal.id,
               timestamp: new Date().toISOString(),
               signerPublicKey: sig.publicKey,
+              signerPublicKeys: [...runningSignerKeys],
+              signatureCount: runningCount,
+              totalWeight: runningWeight,
               // The transaction this signature contributes weight to.
               txHash: proposal.txHash,
               weight: sig.weight,
               requiredWeight: account.thresholds.high,
               previousStatus: proposal.status,
               status: STATUS.pendingSignatures,
+              before: signStateDiff.before,
+              after: signStateDiff.after,
+              stateDiff: signStateDiff,
             },
           });
         }
@@ -567,19 +653,36 @@ export const treasurySignaturesService = {
         });
         const totalWeight = allSignatures.reduce((sum, s) => sum + s.weight, 0);
         const requiredWeight = account.thresholds.high;
+        const allSignerKeys = extractUniqueSignerKeys(allSignatures);
 
         if (totalWeight < requiredWeight) {
           const pendingChanged =
             proposal.status !== STATUS.pendingSignatures || proposal.requiredWeight !== requiredWeight;
           // Advance the proposal version with each new approval. A replay with
           // unchanged weight must not mutate the proposal or add audit rows.
-          if (pendingChanged || allSignatures.length > existing.length) {
+          if (pendingChanged || allSignatures.length > existingCount) {
             await db.treasuryTxProposal.update({
               where: { id: proposal.id },
               data: { status: STATUS.pendingSignatures, requiredWeight },
             });
           }
           if (pendingChanged) {
+            const pendingStateDiff = buildTreasuryStateDiff(
+              {
+                status: proposal.status,
+                signatureCount: existingCount,
+                signerPublicKeys: existingSignerKeys,
+                totalWeight: existingWeight,
+                requiredWeight: proposal.requiredWeight,
+              },
+              {
+                status: STATUS.pendingSignatures,
+                signatureCount: allSignatures.length,
+                signerPublicKeys: allSignerKeys,
+                totalWeight,
+                requiredWeight,
+              }
+            );
             await auditMultisigActionTx(db, {
               userId: args.userId,
               groupId: proposal.groupId,
@@ -589,12 +692,18 @@ export const treasurySignaturesService = {
               correlationId: args.correlationId ?? null,
               action: AuditAction.TREASURY_TX_PROPOSAL_PENDING_UPDATED,
               metadata: {
+                proposalId: proposal.id,
                 txHash: proposal.txHash,
                 previousStatus: proposal.status,
                 status: STATUS.pendingSignatures,
                 previousRequiredWeight: proposal.requiredWeight,
                 requiredWeight,
+                signatureCount: allSignatures.length,
+                signerPublicKeys: allSignerKeys,
                 totalWeight,
+                before: pendingStateDiff.before,
+                after: pendingStateDiff.after,
+                stateDiff: pendingStateDiff,
               },
             });
           }
@@ -606,7 +715,25 @@ export const treasurySignaturesService = {
           };
         }
 
-        const signerPublicKeys = extractUniqueSignerKeys(allSignatures);
+        const signerPublicKeys = allSignerKeys;
+        const readyStateDiff = buildTreasuryStateDiff(
+          {
+            status: proposal.status,
+            signatureCount: existingCount,
+            signerPublicKeys: existingSignerKeys,
+            totalWeight: existingWeight,
+            requiredWeight: proposal.requiredWeight,
+            stellarTxHash: proposal.stellarTxHash ?? null,
+          },
+          {
+            status: STATUS.ready,
+            signatureCount: allSignatures.length,
+            signerPublicKeys,
+            totalWeight,
+            requiredWeight,
+            stellarTxHash: proposal.stellarTxHash ?? null,
+          }
+        );
         await db.treasuryTxProposal.update({
           where: { id: proposal.id },
           data: { status: STATUS.ready, requiredWeight },
@@ -631,6 +758,9 @@ export const treasurySignaturesService = {
             requiredWeight,
             // The envelope hash this threshold decision was made against.
             txHash: proposal.txHash,
+            before: readyStateDiff.before,
+            after: readyStateDiff.after,
+            stateDiff: readyStateDiff,
           },
         });
 
@@ -678,6 +808,24 @@ export const treasurySignaturesService = {
           where: { id: proposal.id },
           data: { status: STATUS.submitted, stellarTxHash: hash },
         });
+        const submitStateDiff = buildTreasuryStateDiff(
+          {
+            status: STATUS.ready,
+            signatureCount: allSignatures.length,
+            signerPublicKeys,
+            totalWeight,
+            requiredWeight,
+            stellarTxHash: null,
+          },
+          {
+            status: STATUS.submitted,
+            signatureCount: allSignatures.length,
+            signerPublicKeys,
+            totalWeight,
+            requiredWeight,
+            stellarTxHash: hash,
+          }
+        );
         await auditMultisigActionTx(db, {
           userId: args.userId,
           groupId: proposal.groupId,
@@ -701,6 +849,9 @@ export const treasurySignaturesService = {
             // was broadcast, and which proposal it was collected for.
             txHash: proposal.txHash,
             executedAt: new Date().toISOString(),
+            before: submitStateDiff.before,
+            after: submitStateDiff.after,
+            stateDiff: submitStateDiff,
           },
         });
         return {
